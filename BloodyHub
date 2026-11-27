@@ -1,0 +1,2152 @@
+--[[
+BLOODY HUB v1.6.2 CLASSIC | WAR TYCOON
+Client-side test script. No external loadstring or remote code loading.
+
+Includes:
+  Combat: target lock aimbot, Head/Torso selection, FOV, team check,
+          configurable hold key, optional local rapid activation tests.
+  Visuals: player box, red Highlight, skeleton, health, name, distance,
+           enemy equipped-tool label, damage indicator.
+  World: heuristic vehicle and base labels (game hierarchy may differ).
+  Movement: Fly, NoClip, local WalkSpeed control.
+  Scanner: read-only owned-base and hierarchy monitoring.
+  UI: tabs, draggable window, RightShift show/hide, X unload.
+  Auto Rebirth intentionally removed in v1.6.2 Classic.
+
+Notes:
+  - Vehicle/base discovery is heuristic because the exact purchased-place hierarchy
+    is not available to this script. It searches common names and Seat instances.
+  - RPG/sniper rapid activation and Tool.Enabled reset are client-side experiments;
+    server-side weapon cooldown/reload validation cannot be universally bypassed.
+  - ESP is throttled and disabled initially; enable it after the menu appears.
+  - Base fallback scan is restricted to direct Workspace children for stability.
+  - Aimbot turns the local camera toward the selected player's chosen body part.
+]]
+
+--// SERVICES
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
+local Workspace = game:GetService("Workspace")
+local LP = Players.LocalPlayer
+
+--// EXECUTOR ENVIRONMENT / RELOAD CLEANUP
+local ENV = _G
+pcall(function()
+    if type(getgenv) == "function" then ENV = getgenv() end
+end)
+if ENV.BloodyHubUnload then pcall(ENV.BloodyHubUnload) end
+
+local RUNNING = true
+local CONNECTIONS = {}
+local PLAYER_DRAW = {}
+local VEHICLE_DRAW = {}
+local BASE_DRAW = {}
+local DAMAGE_STATE = {}
+local DAMAGE_CONNECTIONS = {}
+local WORLD_SCAN_CLOCK = 0
+local DAMAGE_SCAN_CLOCK = 0
+local PLAYER_VISUAL_CLOCK = 0
+local PLAYER_VISUAL_INTERVAL = 0.12 -- about 8 updates/sec, far lighter than per-frame ESP
+local MOVEMENT_CLOCK = 0
+local MOVEMENT_INTERVAL = 0.10
+local WORLD_SCAN_INTERVAL = 30
+local RENDER_ERROR_REPORTED = false
+local AIM_HELD = false
+local AIM_LOCK = nil
+local AIM_KEY_CAPTURE = false
+local AIM_KEY = "MouseButton2"
+local MENU_KEY = Enum.KeyCode.RightShift
+local FLY_KEY_UP = Enum.KeyCode.Space
+local FLY_KEY_DOWN = Enum.KeyCode.LeftControl
+local FLY_BODY_VELOCITY = nil
+local FLY_BODY_GYRO = nil
+local FLY_HUMANOID = nil
+local FLY_OLD_AUTOROTATE = nil
+local NOCLIP_OLD = {}
+local LAST_RAPID_FIRE = 0
+local SELECTED_TAB = "Combat"
+local RUN_SMART_SCAN = nil
+local SMART_SCANNER_OUTPUT = nil
+local SMART_SCANNER_STATUS = nil
+local SMART_SCANNER_LAST_REPORT = ""
+local SMART_SCANNER_BASE = nil
+local SMART_SCANNER_DIRTY = true
+local SMART_SCANNER_BUSY = false
+local SMART_SCANNER_LAST_SCAN = 0
+local SMART_SCANNER_CHANGE_LOG = {}
+local SMART_SCANNER_CONNECTIONS = {}
+
+--// SETTINGS
+local S = {
+    Aimbot = false,
+    AimPart = "Head",
+    AimFOV = 160,
+    FOVCircle = true,
+    AimSmoothness = 1, -- 1 = hard lock
+    TeamCheck = false,
+    WallCheck = false,
+
+    PlayerESP = false, -- enable manually after the menu loads
+    BoxESP = true,
+    PlayerHighlight = true,
+    SkeletonESP = true,
+    HealthESP = true,
+    NameESP = true,
+    DistanceESP = true,
+    EnemyWeaponInfo = true,
+    DamageIndicator = true,
+
+    VehicleESP = false,
+    VehicleHealth = false,
+    BaseESP = false,
+
+    Fly = false,
+    FlySpeed = 75,
+    NoClip = false,
+    SpeedEnabled = false,
+    WalkSpeed = 28,
+    SprintMultiplier = 1.35,
+
+    -- One combined toggle for RPG + explosive sniper tools.
+    ExplosiveRapidFire = false,
+    RapidFireInterval = 0.12,
+
+    LiveScanner = true,
+}
+
+--// UTILITIES
+local function track(signal, callback)
+    local c = signal:Connect(callback)
+    table.insert(CONNECTIONS, c)
+    return c
+end
+
+local function safeDestroy(obj)
+    if obj then pcall(function() obj:Destroy() end) end
+end
+
+local function lower(s)
+    return string.lower(tostring(s or ""))
+end
+
+local function containsAny(s, words)
+    s = lower(s)
+    for _, word in ipairs(words) do
+        if string.find(s, word, 1, true) then return true end
+    end
+    return false
+end
+
+local function getMouseViewportPosition()
+    local p = UIS:GetMouseLocation()
+    local inset = GuiService:GetGuiInset()
+    return Vector2.new(p.X - inset.X, p.Y - inset.Y)
+end
+
+local function colorHex(c)
+    return string.format("#%02X%02X%02X", math.floor(c.R * 255), math.floor(c.G * 255), math.floor(c.B * 255))
+end
+
+local function getCharacter(player)
+    return player and player.Character
+end
+
+local function getHumanoid(character)
+    return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function getRoot(character)
+    return character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Torso"))
+end
+
+local function getAimPart(character)
+    if not character then return nil end
+    if S.AimPart == "Head" then
+        return character:FindFirstChild("Head") or getRoot(character)
+    end
+    return character:FindFirstChild("UpperTorso")
+        or character:FindFirstChild("Torso")
+        or character:FindFirstChild("HumanoidRootPart")
+end
+
+local function isTeammate(player)
+    if not S.TeamCheck then return false end
+    if not LP.Team or not player.Team then return false end
+    return LP.Team == player.Team
+end
+
+local function getEquippedTool(player)
+    local character = getCharacter(player)
+    if not character then return nil end
+    return character:FindFirstChildOfClass("Tool")
+end
+
+local function getAimKeyName()
+    return AIM_KEY == "MouseButton2" and "Right Mouse" or tostring(AIM_KEY):gsub("Enum.KeyCode.", "")
+end
+
+local function keyMatches(input, keyName)
+    if keyName == "MouseButton1" then return input.UserInputType == Enum.UserInputType.MouseButton1 end
+    if keyName == "MouseButton2" then return input.UserInputType == Enum.UserInputType.MouseButton2 end
+    if keyName == "MouseButton3" then return input.UserInputType == Enum.UserInputType.MouseButton3 end
+    return input.KeyCode and input.KeyCode.Name == keyName
+end
+
+local function safeSetVisible(obj, visible)
+    if obj then pcall(function() obj.Visible = visible end) end
+end
+
+--// GUI ROOT
+local GUI_PARENT
+pcall(function()
+    if type(gethui) == "function" then GUI_PARENT = gethui() end
+end)
+if not GUI_PARENT then
+    local ok = pcall(function()
+        local test = Instance.new("Folder")
+        test.Parent = game:GetService("CoreGui")
+        test:Destroy()
+    end)
+    if ok then GUI_PARENT = game:GetService("CoreGui") else GUI_PARENT = LP:WaitForChild("PlayerGui") end
+end
+
+local GUI = Instance.new("ScreenGui")
+GUI.Name = "BloodyHub_WarTycoon"
+GUI.ResetOnSpawn = false
+GUI.IgnoreGuiInset = true
+GUI.DisplayOrder = 99999
+GUI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+GUI.Parent = GUI_PARENT
+
+local WINDOW = Instance.new("Frame")
+WINDOW.Name = "Window"
+WINDOW.Size = UDim2.fromOffset(590, 485)
+WINDOW.Position = UDim2.new(0.5, -295, 0.5, -242)
+WINDOW.BackgroundColor3 = Color3.fromRGB(13, 14, 18)
+WINDOW.BorderSizePixel = 0
+WINDOW.Active = true
+WINDOW.Parent = GUI
+Instance.new("UICorner", WINDOW).CornerRadius = UDim.new(0, 10)
+
+local WINDOW_STROKE = Instance.new("UIStroke")
+WINDOW_STROKE.Color = Color3.fromRGB(105, 28, 38)
+WINDOW_STROKE.Thickness = 1
+WINDOW_STROKE.Parent = WINDOW
+
+local HEADER = Instance.new("Frame")
+HEADER.Size = UDim2.new(1, 0, 0, 43)
+HEADER.BackgroundColor3 = Color3.fromRGB(29, 15, 20)
+HEADER.BorderSizePixel = 0
+HEADER.Parent = WINDOW
+Instance.new("UICorner", HEADER).CornerRadius = UDim.new(0, 10)
+
+local TITLE = Instance.new("TextLabel")
+TITLE.BackgroundTransparency = 1
+TITLE.Position = UDim2.fromOffset(15, 0)
+TITLE.Size = UDim2.new(1, -100, 1, 0)
+TITLE.Font = Enum.Font.GothamBold
+TITLE.Text = "BLOODY HUB"
+TITLE.TextColor3 = Color3.fromRGB(235, 43, 53)
+TITLE.TextSize = 20
+TITLE.TextXAlignment = Enum.TextXAlignment.Left
+TITLE.Parent = HEADER
+
+local SUBTITLE = Instance.new("TextLabel")
+SUBTITLE.BackgroundTransparency = 1
+SUBTITLE.AnchorPoint = Vector2.new(1, 0)
+SUBTITLE.Position = UDim2.new(1, -48, 0, 0)
+SUBTITLE.Size = UDim2.fromOffset(140, 43)
+SUBTITLE.Font = Enum.Font.Gotham
+SUBTITLE.Text = "WAR TYCOON"
+SUBTITLE.TextColor3 = Color3.fromRGB(145, 145, 150)
+SUBTITLE.TextSize = 10
+SUBTITLE.TextXAlignment = Enum.TextXAlignment.Right
+SUBTITLE.Parent = HEADER
+
+local CLOSE = Instance.new("TextButton")
+CLOSE.Size = UDim2.fromOffset(34, 30)
+CLOSE.Position = UDim2.new(1, -39, 0, 6)
+CLOSE.BackgroundColor3 = Color3.fromRGB(120, 27, 38)
+CLOSE.BorderSizePixel = 0
+CLOSE.Text = "X"
+CLOSE.TextColor3 = Color3.new(1, 1, 1)
+CLOSE.Font = Enum.Font.GothamBold
+CLOSE.TextSize = 14
+CLOSE.Parent = HEADER
+Instance.new("UICorner", CLOSE).CornerRadius = UDim.new(0, 6)
+
+local SIDEBAR = Instance.new("Frame")
+SIDEBAR.Position = UDim2.fromOffset(10, 53)
+SIDEBAR.Size = UDim2.new(0, 128, 1, -63)
+SIDEBAR.BackgroundColor3 = Color3.fromRGB(19, 20, 25)
+SIDEBAR.BorderSizePixel = 0
+SIDEBAR.Parent = WINDOW
+Instance.new("UICorner", SIDEBAR).CornerRadius = UDim.new(0, 8)
+
+local CONTENT = Instance.new("Frame")
+CONTENT.Position = UDim2.fromOffset(148, 53)
+CONTENT.Size = UDim2.new(1, -158, 1, -63)
+CONTENT.BackgroundColor3 = Color3.fromRGB(17, 18, 23)
+CONTENT.BorderSizePixel = 0
+CONTENT.Parent = WINDOW
+Instance.new("UICorner", CONTENT).CornerRadius = UDim.new(0, 8)
+
+local PAGES = {}
+local TAB_BUTTONS = {}
+
+local function makePage(name)
+    local page = Instance.new("ScrollingFrame")
+    page.Name = name .. "Page"
+    page.Size = UDim2.new(1, -12, 1, -12)
+    page.Position = UDim2.fromOffset(6, 6)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 3
+    page.ScrollBarImageColor3 = Color3.fromRGB(145, 42, 52)
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.Visible = false
+    page.Parent = CONTENT
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 7)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = page
+
+    local padding = Instance.new("UIPadding")
+    padding.PaddingTop = UDim.new(0, 5)
+    padding.PaddingLeft = UDim.new(0, 5)
+    padding.PaddingRight = UDim.new(0, 5)
+    padding.PaddingBottom = UDim.new(0, 8)
+    padding.Parent = page
+
+    PAGES[name] = page
+    return page
+end
+
+local function switchTab(name)
+    SELECTED_TAB = name
+    for n, page in pairs(PAGES) do page.Visible = (n == name) end
+    for n, button in pairs(TAB_BUTTONS) do
+        button.BackgroundColor3 = (n == name) and Color3.fromRGB(104, 27, 38) or Color3.fromRGB(31, 32, 38)
+        button.TextColor3 = (n == name) and Color3.new(1, 1, 1) or Color3.fromRGB(175, 175, 180)
+    end
+end
+
+local function createTab(name, iconText, order)
+    local button = Instance.new("TextButton")
+    button.Name = name .. "Tab"
+    button.Position = UDim2.fromOffset(7, 9 + (order - 1) * 42)
+    button.Size = UDim2.new(1, -14, 0, 35)
+    button.BackgroundColor3 = Color3.fromRGB(31, 32, 38)
+    button.BorderSizePixel = 0
+    button.Text = iconText .. "  " .. name
+    button.TextColor3 = Color3.fromRGB(175, 175, 180)
+    button.Font = Enum.Font.GothamSemibold
+    button.TextSize = 12
+    button.Parent = SIDEBAR
+    Instance.new("UICorner", button).CornerRadius = UDim.new(0, 6)
+    button.Activated:Connect(function() switchTab(name) end)
+    TAB_BUTTONS[name] = button
+    makePage(name)
+end
+
+createTab("Combat", "✦", 1)
+createTab("Visuals", "◉", 2)
+createTab("World", "⌂", 3)
+createTab("Movement", "➤", 4)
+createTab("Settings", "⚙", 5)
+createTab("Scanner", "⌕", 6)
+
+local function addSection(pageName, text)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -4, 0, 22)
+    label.BackgroundTransparency = 1
+    label.Text = string.upper(text)
+    label.TextColor3 = Color3.fromRGB(225, 65, 75)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 11
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = PAGES[pageName]
+end
+
+local function addButton(pageName, text, callback, color)
+    local button = Instance.new("TextButton")
+    button.Size = UDim2.new(1, -4, 0, 34)
+    button.BackgroundColor3 = color or Color3.fromRGB(37, 38, 45)
+    button.BorderSizePixel = 0
+    button.Text = text
+    button.TextColor3 = Color3.fromRGB(235, 235, 238)
+    button.Font = Enum.Font.Gotham
+    button.TextSize = 12
+    button.Parent = PAGES[pageName]
+    Instance.new("UICorner", button).CornerRadius = UDim.new(0, 6)
+    button.Activated:Connect(callback)
+    return button
+end
+
+local function addToggle(pageName, label, key)
+    local button
+    local function refresh()
+        local on = S[key]
+        button.Text = label .. "     " .. (on and "[ ON ]" or "[ OFF ]")
+        button.BackgroundColor3 = on and Color3.fromRGB(100, 26, 37) or Color3.fromRGB(37, 38, 45)
+    end
+    button = addButton(pageName, label, function()
+        S[key] = not S[key]
+        refresh()
+    end)
+    refresh()
+    return button, refresh
+end
+
+local function addStepper(pageName, label, key, step, minValue, maxValue)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -4, 0, 35)
+    row.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
+    row.BorderSizePixel = 0
+    row.Parent = PAGES[pageName]
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromOffset(10, 0)
+    title.Size = UDim2.new(1, -115, 1, 0)
+    title.Text = label
+    title.TextColor3 = Color3.fromRGB(220, 220, 225)
+    title.Font = Enum.Font.Gotham
+    title.TextSize = 12
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = row
+
+    local value = Instance.new("TextLabel")
+    value.BackgroundTransparency = 1
+    value.Position = UDim2.new(1, -105, 0, 0)
+    value.Size = UDim2.fromOffset(45, 35)
+    value.Text = tostring(S[key])
+    value.TextColor3 = Color3.fromRGB(240, 75, 85)
+    value.Font = Enum.Font.GothamBold
+    value.TextSize = 12
+    value.Parent = row
+
+    local minus = Instance.new("TextButton")
+    minus.Position = UDim2.new(1, -57, 0, 4)
+    minus.Size = UDim2.fromOffset(24, 27)
+    minus.Text = "−"
+    minus.Font = Enum.Font.GothamBold
+    minus.TextSize = 15
+    minus.TextColor3 = Color3.new(1, 1, 1)
+    minus.BackgroundColor3 = Color3.fromRGB(53, 38, 42)
+    minus.BorderSizePixel = 0
+    minus.Parent = row
+    Instance.new("UICorner", minus).CornerRadius = UDim.new(0, 5)
+
+    local plus = Instance.new("TextButton")
+    plus.Position = UDim2.new(1, -29, 0, 4)
+    plus.Size = UDim2.fromOffset(24, 27)
+    plus.Text = "+"
+    plus.Font = Enum.Font.GothamBold
+    plus.TextSize = 15
+    plus.TextColor3 = Color3.new(1, 1, 1)
+    plus.BackgroundColor3 = Color3.fromRGB(80, 31, 39)
+    plus.BorderSizePixel = 0
+    plus.Parent = row
+    Instance.new("UICorner", plus).CornerRadius = UDim.new(0, 5)
+
+    local function update(delta)
+        S[key] = math.clamp(S[key] + delta, minValue, maxValue)
+        value.Text = tostring(S[key])
+    end
+    minus.Activated:Connect(function() update(-step) end)
+    plus.Activated:Connect(function() update(step) end)
+end
+
+--// BUILD COMBAT PAGE
+addSection("Combat", "Targeting")
+addToggle("Combat", "Aimbot / target lock", "Aimbot")
+local AimPartButton
+AimPartButton = addButton("Combat", "Aim part: HEAD", function()
+    S.AimPart = (S.AimPart == "Head") and "Torso" or "Head"
+    AimPartButton.Text = "Aim part: " .. string.upper(S.AimPart)
+end)
+local AimKeyButton
+AimKeyButton = addButton("Combat", "Aim key: " .. getAimKeyName(), function()
+    AIM_KEY_CAPTURE = true
+    AimKeyButton.Text = "Press a key or mouse button..."
+end)
+addToggle("Combat", "Team check", "TeamCheck")
+addToggle("Combat", "Wall check", "WallCheck")
+addToggle("Combat", "FOV circle", "FOVCircle")
+addStepper("Combat", "FOV radius", "AimFOV", 25, 50, 600)
+addStepper("Combat", "Smoothness (1 = hard lock)", "AimSmoothness", 1, 1, 20)
+
+addSection("Combat", "Explosive weapons")
+addToggle("Combat", "Explosive rapid fire (RPG + sniper)", "ExplosiveRapidFire")
+addStepper("Combat", "Activation interval", "RapidFireInterval", 0.02, 0.06, 0.5)
+local RapidInfo = Instance.new("TextLabel")
+RapidInfo.Size = UDim2.new(1, -4, 0, 50)
+RapidInfo.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
+RapidInfo.BorderSizePixel = 0
+RapidInfo.Text = "Repeats local Tool activation for recognized explosive weapons. Server-side ammo, reload and cooldown checks still control actual shots."
+RapidInfo.TextColor3 = Color3.fromRGB(165, 165, 172)
+RapidInfo.Font = Enum.Font.Gotham
+RapidInfo.TextSize = 11
+RapidInfo.TextWrapped = true
+RapidInfo.Parent = PAGES.Combat
+Instance.new("UICorner", RapidInfo).CornerRadius = UDim.new(0, 6)
+
+--// BUILD VISUALS PAGE
+addSection("Visuals", "Players")
+addToggle("Visuals", "Player ESP master", "PlayerESP")
+addToggle("Visuals", "Red character highlight", "PlayerHighlight")
+addToggle("Visuals", "2D box ESP", "BoxESP")
+addToggle("Visuals", "Skeleton ESP", "SkeletonESP")
+addToggle("Visuals", "Health bar", "HealthESP")
+addToggle("Visuals", "Player names", "NameESP")
+addToggle("Visuals", "Distance", "DistanceESP")
+addToggle("Visuals", "Enemy equipped weapon", "EnemyWeaponInfo")
+addToggle("Visuals", "Observed HP loss*", "DamageIndicator")
+
+--// BUILD WORLD PAGE
+addSection("World", "Vehicles and bases")
+addToggle("World", "Vehicle ESP", "VehicleESP")
+addToggle("World", "Vehicle health (when replicated)", "VehicleHealth")
+addToggle("World", "Base ESP / flag color / name", "BaseESP")
+local WorldInfo = Instance.new("TextLabel")
+WorldInfo.Size = UDim2.new(1, -4, 0, 62)
+WorldInfo.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
+WorldInfo.BorderSizePixel = 0
+WorldInfo.Text = "Bases: Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf, Hotel, Juliet, Kilo, Lima, Omega, Romeo, Sierra, Tango, Victor, Yankee, Zulu. Labels use each base flag part color when found."
+WorldInfo.TextColor3 = Color3.fromRGB(165, 165, 172)
+WorldInfo.Font = Enum.Font.Gotham
+WorldInfo.TextSize = 11
+WorldInfo.TextWrapped = true
+WorldInfo.Parent = PAGES.World
+Instance.new("UICorner", WorldInfo).CornerRadius = UDim.new(0, 6)
+
+--// BUILD MOVEMENT PAGE
+addSection("Movement", "Character movement")
+addToggle("Movement", "Fly", "Fly")
+addStepper("Movement", "Fly speed", "FlySpeed", 10, 20, 200)
+addToggle("Movement", "NoClip", "NoClip")
+addToggle("Movement", "Custom WalkSpeed", "SpeedEnabled")
+addStepper("Movement", "WalkSpeed", "WalkSpeed", 4, 16, 100)
+addStepper("Movement", "Sprint multiplier", "SprintMultiplier", 0.05, 1, 2.5)
+local MoveInfo = Instance.new("TextLabel")
+MoveInfo.Size = UDim2.new(1, -4, 0, 48)
+MoveInfo.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
+MoveInfo.BorderSizePixel = 0
+MoveInfo.Text = "Fly: WASD + Space/Ctrl. Native LeftShift sprint is preserved when Speed Override is OFF; with it ON, Sprint Multiplier is applied."
+MoveInfo.TextColor3 = Color3.fromRGB(165, 165, 172)
+MoveInfo.Font = Enum.Font.Gotham
+MoveInfo.TextSize = 11
+MoveInfo.TextWrapped = true
+MoveInfo.Parent = PAGES.Movement
+Instance.new("UICorner", MoveInfo).CornerRadius = UDim.new(0, 6)
+
+--// BUILD SMART SCANNER PAGE (integrated, read-only)
+addSection("Scanner", "Live base scanner")
+local ScannerScanButton = addButton("Scanner", "SCAN MY OWNED BASE", function()
+    if RUN_SMART_SCAN then
+        task.spawn(function()
+            local ok, report = pcall(RUN_SMART_SCAN, true)
+            if not ok then
+                if SMART_SCANNER_STATUS then SMART_SCANNER_STATUS.Text = "Scanner error: " .. tostring(report) end
+            end
+        end)
+    end
+end, Color3.fromRGB(82, 35, 44))
+local ScannerCopyButton = addButton("Scanner", "COPY FULL REPORT", function()
+    local copied = false
+    if type(setclipboard) == "function" then
+        copied = pcall(setclipboard, SMART_SCANNER_LAST_REPORT)
+    elseif type(toclipboard) == "function" then
+        copied = pcall(toclipboard, SMART_SCANNER_LAST_REPORT)
+    end
+    if SMART_SCANNER_STATUS then
+        SMART_SCANNER_STATUS.Text = copied and "Report copied to clipboard." or "Clipboard unavailable: select report text and copy manually."
+    end
+end)
+local ScannerLiveButton
+ScannerLiveButton = addButton("Scanner", "LIVE MONITOR: ON", function()
+    S.LiveScanner = not S.LiveScanner
+    ScannerLiveButton.Text = "LIVE MONITOR: " .. (S.LiveScanner and "ON" or "OFF")
+    SMART_SCANNER_DIRTY = true
+end)
+SMART_SCANNER_STATUS = Instance.new("TextLabel")
+SMART_SCANNER_STATUS.Size = UDim2.new(1, -4, 0, 42)
+SMART_SCANNER_STATUS.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
+SMART_SCANNER_STATUS.BorderSizePixel = 0
+SMART_SCANNER_STATUS.Text = "Status: waiting for owned-base scan..."
+SMART_SCANNER_STATUS.TextColor3 = Color3.fromRGB(175, 175, 182)
+SMART_SCANNER_STATUS.Font = Enum.Font.Gotham
+SMART_SCANNER_STATUS.TextSize = 11
+SMART_SCANNER_STATUS.TextWrapped = true
+SMART_SCANNER_STATUS.Parent = PAGES.Scanner
+Instance.new("UICorner", SMART_SCANNER_STATUS).CornerRadius = UDim.new(0, 6)
+SMART_SCANNER_OUTPUT = Instance.new("TextBox")
+SMART_SCANNER_OUTPUT.Size = UDim2.new(1, -4, 0, 370)
+SMART_SCANNER_OUTPUT.BackgroundColor3 = Color3.fromRGB(22, 22, 27)
+SMART_SCANNER_OUTPUT.BorderSizePixel = 0
+SMART_SCANNER_OUTPUT.TextColor3 = Color3.fromRGB(220, 220, 225)
+SMART_SCANNER_OUTPUT.Font = Enum.Font.Code
+SMART_SCANNER_OUTPUT.TextSize = 10
+SMART_SCANNER_OUTPUT.TextXAlignment = Enum.TextXAlignment.Left
+SMART_SCANNER_OUTPUT.TextYAlignment = Enum.TextYAlignment.Top
+SMART_SCANNER_OUTPUT.TextWrapped = false
+SMART_SCANNER_OUTPUT.ClearTextOnFocus = false
+SMART_SCANNER_OUTPUT.TextEditable = true
+SMART_SCANNER_OUTPUT.MultiLine = true
+SMART_SCANNER_OUTPUT.Text = "Waiting for scan...\nThe scanner only reads your owned base and live changes."
+SMART_SCANNER_OUTPUT.Parent = PAGES.Scanner
+Instance.new("UICorner", SMART_SCANNER_OUTPUT).CornerRadius = UDim.new(0, 6)
+local ScannerInfo = Instance.new("TextLabel")
+ScannerInfo.Size = UDim2.new(1, -4, 0, 48)
+ScannerInfo.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
+ScannerInfo.BorderSizePixel = 0
+ScannerInfo.Text = "Read-only: no purchases, teleports, collection, remotes or rebirth actions. Owner is verified against LocalPlayer, not a hard-coded base name."
+ScannerInfo.TextColor3 = Color3.fromRGB(155, 155, 163)
+ScannerInfo.Font = Enum.Font.Gotham
+ScannerInfo.TextSize = 10
+ScannerInfo.TextWrapped = true
+ScannerInfo.Parent = PAGES.Scanner
+Instance.new("UICorner", ScannerInfo).CornerRadius = UDim.new(0, 6)
+
+--// BUILD SETTINGS PAGE
+addSection("Settings", "Interface")
+local MenuKeyButton
+MenuKeyButton = addButton("Settings", "Menu key: RightShift", function()
+    MenuKeyButton.Text = "Press a key for menu..."
+    MenuKeyButton:SetAttribute("Capturing", true)
+end)
+addButton("Settings", "Hide menu (RightShift)", function()
+    WINDOW.Visible = false
+end)
+addButton("Settings", "UNLOAD BLOODY HUB", function()
+    if ENV.BloodyHubUnload then ENV.BloodyHubUnload() end
+end, Color3.fromRGB(115, 25, 37))
+local Disclaimer = Instance.new("TextLabel")
+Disclaimer.Size = UDim2.new(1, -4, 0, 85)
+Disclaimer.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
+Disclaimer.BorderSizePixel = 0
+Disclaimer.Text = "Rapid fire repeats local Tool activation only; server-side cooldown/ammo validation remains authoritative. *HP LOSS is observed health change, not verified attacker damage."
+Disclaimer.TextColor3 = Color3.fromRGB(165, 165, 172)
+Disclaimer.Font = Enum.Font.Gotham
+Disclaimer.TextSize = 11
+Disclaimer.TextWrapped = true
+Disclaimer.Parent = PAGES.Settings
+Instance.new("UICorner", Disclaimer).CornerRadius = UDim.new(0, 6)
+
+switchTab("Combat")
+
+--// DRAGGING
+local DRAGGING = false
+local DRAG_START
+local START_POS
+track(HEADER.InputBegan, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        DRAGGING = true
+        DRAG_START = input.Position
+        START_POS = WINDOW.Position
+    end
+end)
+track(UIS.InputChanged, function(input)
+    if DRAGGING and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local d = input.Position - DRAG_START
+        WINDOW.Position = UDim2.new(START_POS.X.Scale, START_POS.X.Offset + d.X, START_POS.Y.Scale, START_POS.Y.Offset + d.Y)
+    end
+end)
+track(UIS.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then DRAGGING = false end
+end)
+
+--// INPUT / KEYBINDS
+track(UIS.InputBegan, function(input, processed)
+    if AIM_KEY_CAPTURE then
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton2 then
+            AIM_KEY = "MouseButton2"
+        elseif input.UserInputType == Enum.UserInputType.MouseButton3 then
+            AIM_KEY = "MouseButton3"
+        elseif input.KeyCode and input.KeyCode ~= Enum.KeyCode.Unknown then
+            AIM_KEY = input.KeyCode.Name
+        else
+            return
+        end
+        AIM_KEY_CAPTURE = false
+        AimKeyButton.Text = "Aim key: " .. getAimKeyName()
+        AIM_HELD = true
+        AIM_LOCK = nil
+        return
+    end
+
+    if MenuKeyButton:GetAttribute("Capturing") then
+        if input.KeyCode and input.KeyCode ~= Enum.KeyCode.Unknown then
+            MENU_KEY = input.KeyCode
+            MenuKeyButton:SetAttribute("Capturing", false)
+            MenuKeyButton.Text = "Menu key: " .. MENU_KEY.Name
+        end
+        return
+    end
+
+    if keyMatches(input, AIM_KEY) then
+        AIM_HELD = true
+        AIM_LOCK = nil
+    end
+
+    if input.KeyCode == MENU_KEY then
+        WINDOW.Visible = not WINDOW.Visible
+    end
+end)
+
+track(UIS.InputEnded, function(input)
+    if keyMatches(input, AIM_KEY) then
+        AIM_HELD = false
+        AIM_LOCK = nil
+    end
+end)
+
+CLOSE.Activated:Connect(function()
+    if ENV.BloodyHubUnload then ENV.BloodyHubUnload() end
+end)
+
+--// SCREEN ESP HELPERS
+local function makeScreenLine(parent, color, thickness)
+    local line = Instance.new("Frame")
+    line.BorderSizePixel = 0
+    line.BackgroundColor3 = color or Color3.fromRGB(230, 35, 45)
+    line.Size = UDim2.fromOffset(1, thickness or 2)
+    line.AnchorPoint = Vector2.new(0, 0.5)
+    line.Visible = false
+    line.ZIndex = 20
+    line.Parent = parent
+    return line
+end
+
+local function setLine(line, a, b, thickness)
+    local delta = b - a
+    local length = delta.Magnitude
+    if length < 1 then line.Visible = false return end
+    line.Position = UDim2.fromOffset(a.X, a.Y)
+    line.Size = UDim2.fromOffset(length, thickness or 2)
+    line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+    line.Visible = true
+end
+
+local R6_BONES = {
+    {"Head", "Torso"}, {"Torso", "Left Arm"}, {"Torso", "Right Arm"},
+    {"Torso", "Left Leg"}, {"Torso", "Right Leg"}
+}
+local R15_BONES = {
+    {"Head", "UpperTorso"}, {"UpperTorso", "LowerTorso"},
+    {"UpperTorso", "LeftUpperArm"}, {"LeftUpperArm", "LeftLowerArm"}, {"LeftLowerArm", "LeftHand"},
+    {"UpperTorso", "RightUpperArm"}, {"RightUpperArm", "RightLowerArm"}, {"RightLowerArm", "RightHand"},
+    {"LowerTorso", "LeftUpperLeg"}, {"LeftUpperLeg", "LeftLowerLeg"}, {"LeftLowerLeg", "LeftFoot"},
+    {"LowerTorso", "RightUpperLeg"}, {"RightUpperLeg", "RightLowerLeg"}, {"RightLowerLeg", "RightFoot"}
+}
+
+local function createPlayerVisual(player)
+    if PLAYER_DRAW[player] then return PLAYER_DRAW[player] end
+    local d = {
+        Box = {}, Skeleton = {},
+        Name = Instance.new("TextLabel"),
+        Distance = Instance.new("TextLabel"),
+        Weapon = Instance.new("TextLabel"),
+        HealthBack = Instance.new("Frame"),
+        HealthFill = Instance.new("Frame"),
+        Highlight = nil,
+        Character = nil,
+        DamageLabel = Instance.new("TextLabel"),
+    }
+    for i = 1, 4 do d.Box[i] = makeScreenLine(GUI, Color3.fromRGB(235, 40, 50), 2) end
+    for i = 1, 14 do d.Skeleton[i] = makeScreenLine(GUI, Color3.fromRGB(245, 70, 80), 1.5) end
+
+    local function label(obj, color, size)
+        obj.BackgroundTransparency = 1
+        obj.TextColor3 = color
+        obj.TextStrokeTransparency = 0
+        obj.TextStrokeColor3 = Color3.new(0, 0, 0)
+        obj.Font = Enum.Font.GothamBold
+        obj.TextSize = size
+        obj.TextXAlignment = Enum.TextXAlignment.Center
+        obj.Visible = false
+        obj.ZIndex = 22
+        obj.Parent = GUI
+    end
+    label(d.Name, Color3.new(1, 1, 1), 12)
+    label(d.Distance, Color3.fromRGB(255, 95, 95), 11)
+    label(d.Weapon, Color3.fromRGB(255, 205, 115), 11)
+    label(d.DamageLabel, Color3.fromRGB(255, 75, 75), 15)
+
+    d.HealthBack.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+    d.HealthBack.BorderSizePixel = 0
+    d.HealthBack.Visible = false
+    d.HealthBack.ZIndex = 21
+    d.HealthBack.Parent = GUI
+    d.HealthFill.BackgroundColor3 = Color3.fromRGB(55, 220, 90)
+    d.HealthFill.BorderSizePixel = 0
+    d.HealthFill.Visible = false
+    d.HealthFill.ZIndex = 22
+    d.HealthFill.Parent = GUI
+    PLAYER_DRAW[player] = d
+    return d
+end
+
+local function hidePlayerVisual(d)
+    for _, o in ipairs(d.Box) do o.Visible = false end
+    for _, o in ipairs(d.Skeleton) do o.Visible = false end
+    d.Name.Visible = false
+    d.Distance.Visible = false
+    d.Weapon.Visible = false
+    d.DamageLabel.Visible = false
+    d.HealthBack.Visible = false
+    d.HealthFill.Visible = false
+    if d.Highlight then d.Highlight.Enabled = false end
+end
+
+local function removePlayerVisual(player)
+    local d = PLAYER_DRAW[player]
+    if not d then return end
+    for _, o in ipairs(d.Box) do safeDestroy(o) end
+    for _, o in ipairs(d.Skeleton) do safeDestroy(o) end
+    for _, k in ipairs({"Name", "Distance", "Weapon", "HealthBack", "HealthFill", "DamageLabel", "Highlight"}) do safeDestroy(d[k]) end
+    PLAYER_DRAW[player] = nil
+    DAMAGE_STATE[player] = nil
+    if DAMAGE_CONNECTIONS and DAMAGE_CONNECTIONS[player] then
+        pcall(function() DAMAGE_CONNECTIONS[player]:Disconnect() end)
+        DAMAGE_CONNECTIONS[player] = nil
+    end
+end
+
+local function updateHighlight(d, character)
+    if not S.PlayerHighlight then
+        if d.Highlight then d.Highlight.Enabled = false end
+        return
+    end
+    if d.Character ~= character or not d.Highlight then
+        safeDestroy(d.Highlight)
+        local h = Instance.new("Highlight")
+        h.Name = "BloodyHub_PlayerHighlight"
+        h.Adornee = character
+        h.FillColor = Color3.fromRGB(220, 20, 35)
+        h.OutlineColor = Color3.fromRGB(255, 75, 75)
+        h.FillTransparency = 0.58
+        h.OutlineTransparency = 0
+        h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        h.Parent = character
+        d.Highlight = h
+        d.Character = character
+    end
+    d.Highlight.Enabled = true
+end
+
+local function updateDamageTracker(player, humanoid, d)
+    local old = DAMAGE_STATE[player]
+    if old and old.Humanoid == humanoid then return end
+    if DAMAGE_CONNECTIONS[player] then
+        pcall(function() DAMAGE_CONNECTIONS[player]:Disconnect() end)
+        DAMAGE_CONNECTIONS[player] = nil
+    end
+
+    DAMAGE_STATE[player] = {
+        Humanoid = humanoid,
+        Health = humanoid.Health,
+        BurstTotal = 0,
+        BurstUntil = 0,
+        Text = "",
+        Until = 0
+    }
+
+    local damageConnection = humanoid.HealthChanged:Connect(function(newHealth)
+        if not RUNNING then return end
+        local state = DAMAGE_STATE[player]
+        if not state or state.Humanoid ~= humanoid then return end
+
+        local loss = state.Health - newHealth
+        local now = os.clock()
+        if loss > 0.05 then
+            -- Aggregate rapid health replication updates into one observed HP loss.
+            if now <= state.BurstUntil then
+                state.BurstTotal = state.BurstTotal + loss
+            else
+                state.BurstTotal = loss
+            end
+            state.BurstUntil = now + 0.30
+            state.Text = string.format("HP LOSS -%.1f", state.BurstTotal)
+            state.Until = now + 1.25
+        elseif loss < -0.05 then
+            state.BurstTotal = 0
+            state.BurstUntil = 0
+        end
+        state.Health = newHealth
+    end)
+    DAMAGE_CONNECTIONS[player] = damageConnection
+    table.insert(CONNECTIONS, damageConnection)
+end
+
+local function updatePlayerESP(player, camera, localRoot)
+    if not S.PlayerESP then
+        local existing = PLAYER_DRAW[player]
+        if existing then hidePlayerVisual(existing) end
+        return
+    end
+    local d = createPlayerVisual(player)
+    if isTeammate(player) then hidePlayerVisual(d) return end
+
+    local character = getCharacter(player)
+    local hum = getHumanoid(character)
+    local root = getRoot(character)
+    if not character or not hum or hum.Health <= 0 or not root then hidePlayerVisual(d) return end
+
+    updateHighlight(d, character)
+    if hum then updateDamageTracker(player, hum, d) end
+
+    local ok, cf, size = pcall(function() return character:GetBoundingBox() end)
+    if not ok then hidePlayerVisual(d) return end
+
+    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+    local validCorners = 0
+    for x = -1, 1, 2 do
+        for y = -1, 1, 2 do
+            for z = -1, 1, 2 do
+                local worldPos = cf:PointToWorldSpace(Vector3.new(size.X*x/2, size.Y*y/2, size.Z*z/2))
+                local v = camera:WorldToViewportPoint(worldPos)
+                if v.Z > 0 then
+                    minX = math.min(minX, v.X); minY = math.min(minY, v.Y)
+                    maxX = math.max(maxX, v.X); maxY = math.max(maxY, v.Y)
+                    validCorners += 1
+                end
+            end
+        end
+    end
+    if validCorners < 2 or maxX <= minX or maxY <= minY then
+        for _, line in ipairs(d.Box) do line.Visible = false end
+        for _, line in ipairs(d.Skeleton) do line.Visible = false end
+        d.Name.Visible = false; d.Distance.Visible = false; d.Weapon.Visible = false
+        d.HealthBack.Visible = false; d.HealthFill.Visible = false
+        return
+    end
+
+    if S.BoxESP then
+        local a = Vector2.new(minX, minY)
+        local b = Vector2.new(maxX, minY)
+        local c = Vector2.new(maxX, maxY)
+        local e = Vector2.new(minX, maxY)
+        setLine(d.Box[1], a, b, 2); setLine(d.Box[2], b, c, 2)
+        setLine(d.Box[3], c, e, 2); setLine(d.Box[4], e, a, 2)
+    else
+        for _, line in ipairs(d.Box) do line.Visible = false end
+    end
+
+    if S.SkeletonESP then
+        local bones = character:FindFirstChild("UpperTorso") and R15_BONES or R6_BONES
+        for i, pair in ipairs(bones) do
+            local p1 = character:FindFirstChild(pair[1])
+            local p2 = character:FindFirstChild(pair[2])
+            if p1 and p2 and p1:IsA("BasePart") and p2:IsA("BasePart") then
+                local v1 = camera:WorldToViewportPoint(p1.Position)
+                local v2 = camera:WorldToViewportPoint(p2.Position)
+                if v1.Z > 0 and v2.Z > 0 then
+                    setLine(d.Skeleton[i], Vector2.new(v1.X, v1.Y), Vector2.new(v2.X, v2.Y), 1.5)
+                else
+                    d.Skeleton[i].Visible = false
+                end
+            else
+                d.Skeleton[i].Visible = false
+            end
+        end
+        for i = #bones + 1, #d.Skeleton do d.Skeleton[i].Visible = false end
+    else
+        for _, line in ipairs(d.Skeleton) do line.Visible = false end
+    end
+
+    local centerX = (minX + maxX) / 2
+    d.Name.Text = player.DisplayName ~= player.Name and (player.DisplayName .. " (" .. player.Name .. ")") or player.Name
+    d.Name.Position = UDim2.fromOffset(centerX - 115, minY - 18)
+    d.Name.Size = UDim2.fromOffset(230, 16)
+    d.Name.Visible = S.NameESP
+
+    local labelY = minY - 34
+    local tool = getEquippedTool(player)
+    if S.EnemyWeaponInfo and tool then
+        d.Weapon.Text = "[" .. tool.Name .. "]"
+        d.Weapon.Position = UDim2.fromOffset(centerX - 115, labelY)
+        d.Weapon.Size = UDim2.fromOffset(230, 15)
+        d.Weapon.Visible = true
+    else
+        d.Weapon.Visible = false
+    end
+
+    if S.DistanceESP and localRoot then
+        d.Distance.Text = tostring(math.floor((root.Position - localRoot.Position).Magnitude)) .. " studs"
+        d.Distance.Position = UDim2.fromOffset(centerX - 90, maxY + 2)
+        d.Distance.Size = UDim2.fromOffset(180, 15)
+        d.Distance.Visible = true
+    else
+        d.Distance.Visible = false
+    end
+
+    if S.HealthESP then
+        local hp = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+        d.HealthBack.Position = UDim2.fromOffset(minX - 7, minY)
+        d.HealthBack.Size = UDim2.fromOffset(4, maxY - minY)
+        d.HealthBack.Visible = true
+        d.HealthFill.Position = UDim2.fromOffset(minX - 7, maxY - (maxY - minY) * hp)
+        d.HealthFill.Size = UDim2.fromOffset(4, (maxY - minY) * hp)
+        d.HealthFill.BackgroundColor3 = Color3.fromRGB(math.floor(230 * (1-hp) + 35), math.floor(205 * hp + 35), 55)
+        d.HealthFill.Visible = true
+    else
+        d.HealthBack.Visible = false; d.HealthFill.Visible = false
+    end
+
+    local state = DAMAGE_STATE[player]
+    if S.DamageIndicator and state and state.Until > os.clock() then
+        local head = character:FindFirstChild("Head") or root
+        local p = camera:WorldToViewportPoint(head.Position + Vector3.new(0, 2.2, 0))
+        if p.Z > 0 then
+            d.DamageLabel.Text = state.Text .. "*"
+            d.DamageLabel.Position = UDim2.fromOffset(p.X - 45, p.Y - 18)
+            d.DamageLabel.Size = UDim2.fromOffset(90, 20)
+            d.DamageLabel.Visible = true
+        else d.DamageLabel.Visible = false end
+    else
+        d.DamageLabel.Visible = false
+    end
+end
+
+--// AIMBOT TARGETING
+local function hasLineOfSight(camera, character, part)
+    if not S.WallCheck then return true end
+    local origin = camera.CFrame.Position
+    local direction = part.Position - origin
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {LP.Character, camera}
+    params.IgnoreWater = true
+    local result = Workspace:Raycast(origin, direction, params)
+    return result == nil or result.Instance:IsDescendantOf(character)
+end
+
+local function getTargetPart(player)
+    if not player or player == LP or isTeammate(player) then return nil end
+    local char = getCharacter(player)
+    local hum = getHumanoid(char)
+    if not char or not hum or hum.Health <= 0 then return nil end
+    local part = getAimPart(char)
+    if not part or not part:IsA("BasePart") then return nil end
+    return part, char
+end
+
+local function findClosestTarget(camera, mousePos)
+    local bestPlayer, bestDistance = nil, S.AimFOV
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LP then
+            local part, character = getTargetPart(player)
+            if part and hasLineOfSight(camera, character, part) then
+                local v, onScreen = camera:WorldToViewportPoint(part.Position)
+                if onScreen and v.Z > 0 then
+                    local dist = (Vector2.new(v.X, v.Y) - mousePos).Magnitude
+                    if dist <= bestDistance then bestDistance = dist; bestPlayer = player end
+                end
+            end
+        end
+    end
+    return bestPlayer
+end
+
+local function updateAimbot(camera, mousePos)
+    if not S.Aimbot or not AIM_HELD then AIM_LOCK = nil return end
+    if not AIM_LOCK then AIM_LOCK = findClosestTarget(camera, mousePos) end
+    if not AIM_LOCK then return end
+    local part, character = getTargetPart(AIM_LOCK)
+    if not part then AIM_LOCK = nil return end
+    if not hasLineOfSight(camera, character, part) then return end
+
+    local target = CFrame.lookAt(camera.CFrame.Position, part.Position)
+    local smooth = math.max(1, S.AimSmoothness)
+    if smooth <= 1 then
+        camera.CFrame = target
+    else
+        camera.CFrame = camera.CFrame:Lerp(target, 1 / smooth)
+    end
+end
+
+--// WORLD ESP: VEHICLES / BASES (HEURISTICS)
+local function makeBillboard(adornee, name, color, height)
+    if not adornee then return nil end
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = name
+    billboard.Adornee = adornee
+    billboard.Size = UDim2.fromOffset(230, 52)
+    billboard.StudsOffset = Vector3.new(0, height or 4, 0)
+    billboard.AlwaysOnTop = true
+    billboard.MaxDistance = 2500
+    billboard.Parent = GUI_PARENT
+
+    local text = Instance.new("TextLabel")
+    text.Size = UDim2.fromScale(1, 1)
+    text.BackgroundTransparency = 1
+    text.TextColor3 = color or Color3.new(1,1,1)
+    text.TextStrokeTransparency = 0
+    text.TextStrokeColor3 = Color3.new(0,0,0)
+    text.Font = Enum.Font.GothamBold
+    text.TextSize = 12
+    text.TextWrapped = true
+    text.Parent = billboard
+    return {Billboard = billboard, Text = text, Adornee = adornee}
+end
+
+local function getVehicleModel(seat)
+    local node = seat.Parent
+    local found = nil
+    while node and node ~= Workspace do
+        if node:IsA("Model") then found = node; break end
+        node = node.Parent
+    end
+    return found
+end
+
+local function classifyVehicle(model)
+    local n = lower(model.Name)
+    if containsAny(n, {"heli", "helicopter", "plane", "jet", "aircraft", "fighter", "bomber"}) then return "AIR" end
+    if containsAny(n, {"boat", "ship", "sub", "water", "raft"}) then return "WATER" end
+    if containsAny(n, {"tank", "car", "truck", "jeep", "apc", "humvee", "vehicle", "transport"}) then return "GROUND" end
+    return "VEHICLE"
+end
+
+local function getVehicleHealth(model)
+    -- Keep this lookup shallow: recursive scans of every vehicle can be expensive.
+    local attr = model:GetAttribute("Health") or model:GetAttribute("HP")
+    if type(attr) == "number" then return math.floor(attr) end
+    for _, obj in ipairs(model:GetChildren()) do
+        if (obj:IsA("NumberValue") or obj:IsA("IntValue")) and containsAny(obj.Name, {"health", "hp"}) then
+            return math.floor(obj.Value)
+        end
+    end
+    return nil
+end
+
+local function scanVehicles()
+    local found = {}
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("VehicleSeat") or (obj:IsA("Seat") and containsAny(obj.Name, {"driver", "pilot", "vehicle", "seat"})) then
+            local model = getVehicleModel(obj)
+            if model and model:IsDescendantOf(Workspace) then
+                found[model] = {Model = model, Seat = obj}
+            end
+        end
+    end
+
+    for model, data in pairs(VEHICLE_DRAW) do
+        if not found[model] or not model:IsDescendantOf(Workspace) then
+            safeDestroy(data.Billboard)
+            VEHICLE_DRAW[model] = nil
+        end
+    end
+
+    for model, info in pairs(found) do
+        if not VEHICLE_DRAW[model] then
+            local anchor = model.PrimaryPart or info.Seat
+            local bb = makeBillboard(anchor, "BloodyVehicleESP", Color3.fromRGB(110, 220, 255), 5)
+            if bb then VEHICLE_DRAW[model] = bb end
+        end
+        local data = VEHICLE_DRAW[model]
+        if data then
+            local seat = info.Seat
+            local occupant = seat.Occupant
+            local driver = "Empty"
+            if occupant and occupant.Parent then
+                local p = Players:GetPlayerFromCharacter(occupant.Parent)
+                driver = p and p.Name or "Occupied"
+            end
+            local extra = ""
+            if S.VehicleHealth then
+                local hp = getVehicleHealth(model)
+                if hp then extra = " | HP " .. hp end
+            end
+            data.Text.Text = "[" .. classifyVehicle(model) .. "] " .. model.Name .. "\nDriver: " .. driver .. extra
+            data.Billboard.Enabled = S.VehicleESP
+            data.Text.Visible = S.VehicleESP
+        end
+    end
+end
+
+local BASE_NAMES = {
+    "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot",
+    "Golf", "Hotel", "Juliet", "Kilo", "Lima", "Omega",
+    "Romeo", "Sierra", "Tango", "Victor", "Yankee", "Zulu"
+}
+
+local function findTycoonsFolder()
+    local tycoonRoot = Workspace:FindFirstChild("Tycoon")
+    if tycoonRoot then
+        local tycoons = tycoonRoot:FindFirstChild("Tycoons")
+        if tycoons then return tycoons end
+    end
+
+    -- Some copied places rename the root but preserve the Tycoons folder.
+    for _, child in ipairs(Workspace:GetChildren()) do
+        if child:IsA("Folder") or child:IsA("Model") then
+            local tycoons = child:FindFirstChild("Tycoons")
+            if tycoons then return tycoons end
+        end
+    end
+    return nil
+end
+
+local function findFlagPart(model)
+    local preferred = {"Flag", "FlagPart", "TeamFlag", "FlagPole", "Banner"}
+    for _, wanted in ipairs(preferred) do
+        local exact = model:FindFirstChild(wanted, true)
+        if exact and exact:IsA("BasePart") then return exact end
+    end
+    for _, obj in ipairs(model:GetDescendants()) do
+        if obj:IsA("BasePart") and containsAny(obj.Name, {"flag", "banner"}) then
+            return obj
+        end
+    end
+    return nil
+end
+
+local function getBaseFlagColor(model, flag)
+    if flag then return flag.Color end
+
+    for _, key in ipairs({"FlagColor", "TeamColor", "Color"}) do
+        local value = model:GetAttribute(key)
+        if typeof(value) == "Color3" then return value end
+        if typeof(value) == "BrickColor" then return value.Color end
+    end
+
+    for _, obj in ipairs(model:GetDescendants()) do
+        if (obj:IsA("Color3Value") or obj:IsA("BrickColorValue"))
+            and containsAny(obj.Name, {"flagcolor", "teamcolor", "color"}) then
+            if obj:IsA("Color3Value") then return obj.Value end
+            return obj.Value.Color
+        end
+    end
+
+    return Color3.fromRGB(180, 180, 190)
+end
+
+local function getBaseAnchor(model, flag)
+    if flag then return flag end
+    local essentials = model:FindFirstChild("Essentials")
+    if essentials then
+        local spawn = essentials:FindFirstChild("Spawn")
+        if spawn and spawn:IsA("BasePart") then return spawn end
+    end
+    if model.PrimaryPart then return model.PrimaryPart end
+    return model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function scanBases()
+    local found = {}
+    local tycoons = findTycoonsFolder()
+
+    if tycoons then
+        for _, baseName in ipairs(BASE_NAMES) do
+            local model = tycoons:FindFirstChild(baseName)
+            if model and model:IsA("Model") then
+                local flag = findFlagPart(model)
+                local anchor = getBaseAnchor(model, flag)
+                if anchor then
+                    found[model] = {
+                        Name = baseName,
+                        Anchor = anchor,
+                        Flag = flag,
+                        Color = getBaseFlagColor(model, flag)
+                    }
+                end
+            end
+        end
+    else
+        -- Safe fallback: inspect only direct Workspace children. A full Workspace:GetDescendants()
+        -- sweep plus recursive flag searches was one of the heaviest possible paths on large maps.
+        local known = {}
+        for _, name in ipairs(BASE_NAMES) do known[name] = true end
+        for _, obj in ipairs(Workspace:GetChildren()) do
+            if obj:IsA("Model") and known[obj.Name] then
+                local flag = findFlagPart(obj)
+                local anchor = getBaseAnchor(obj, flag)
+                if anchor then
+                    found[obj] = {
+                        Name = obj.Name,
+                        Anchor = anchor,
+                        Flag = flag,
+                        Color = getBaseFlagColor(obj, flag)
+                    }
+                end
+            end
+        end
+    end
+
+    for model, data in pairs(BASE_DRAW) do
+        if not found[model] or not model:IsDescendantOf(Workspace) then
+            safeDestroy(data.Billboard)
+            BASE_DRAW[model] = nil
+        end
+    end
+
+    for model, info in pairs(found) do
+        local data = BASE_DRAW[model]
+        if not data or data.Adornee ~= info.Anchor then
+            if data then safeDestroy(data.Billboard) end
+            local billboard = makeBillboard(
+                info.Anchor,
+                "BloodyBaseESP",
+                info.Color,
+                7
+            )
+            if billboard then
+                BASE_DRAW[model] = billboard
+                data = billboard
+            end
+        end
+
+        if data then
+            local owner = model:GetAttribute("OwnerName")
+                or model:GetAttribute("Owner")
+                or ""
+            if typeof(owner) == "Instance" then owner = owner.Name end
+
+            data.Text.TextColor3 = info.Color
+            data.Text.Text = string.upper(info.Name) .. " BASE\nFLAG " .. colorHex(info.Color)
+            if tostring(owner) ~= "" and tostring(owner) ~= "Unknown" then
+                data.Text.Text = data.Text.Text .. " | " .. tostring(owner)
+            end
+            data.Billboard.Enabled = S.BaseESP
+            data.Text.Visible = S.BaseESP
+        end
+    end
+end
+
+--// OWNED BASE DISCOVERY FOR THE READ-ONLY SMART SCANNER
+-- The owner is verified against LocalPlayer; no username or base name is hard-coded.
+local OWNED_BASE_MARKERS = {
+    "Operations", "Resources", "PurchasedObjects", "BuyObject",
+    "Essentials", "Persistent", "TeamColor", "Loaded"
+}
+
+local function scalarOwnerMatches(value)
+    if typeof(value) == "Instance" then
+        return value == LP
+    end
+    if type(value) == "string" then
+        local v = lower(value)
+        return v == lower(LP.Name) or v == tostring(LP.UserId)
+            or v == lower(LP.DisplayName)
+    end
+    if type(value) == "number" then
+        return value == LP.UserId
+    end
+    return false
+end
+
+local function readOwnerValue(base)
+    if not base then return nil, "missing" end
+    local owner = base:FindFirstChild("Owner")
+    if owner and owner:IsA("ObjectValue") then
+        local ok, value = pcall(function() return owner.Value end)
+        if ok then return value, "Owner.ObjectValue" end
+    elseif owner and (owner:IsA("StringValue") or owner:IsA("IntValue") or owner:IsA("NumberValue")) then
+        local ok, value = pcall(function() return owner.Value end)
+        if ok then return value, "Owner." .. owner.ClassName end
+    end
+
+    for _, key in ipairs({"OwnerName", "OwnerUserId", "OwnerId", "ClaimedBy", "PlayerName"}) do
+        local ok, value = pcall(function() return base:GetAttribute(key) end)
+        if ok and value ~= nil then return value, "Attribute." .. key end
+    end
+    return nil, "no owner field"
+end
+
+local function baseStructureScore(model)
+    local score = 0
+    for _, marker in ipairs(OWNED_BASE_MARKERS) do
+        if model:FindFirstChild(marker) then score += 1 end
+    end
+    if model:FindFirstChild("Owner") then score += 3 end
+    return score
+end
+
+local function isStructurallyTycoon(model)
+    if not model or not (model:IsA("Model") or model:IsA("Folder")) then return false end
+    local hasOwner = model:FindFirstChild("Owner") ~= nil
+    local markers = 0
+    for _, marker in ipairs({"Operations", "Resources", "PurchasedObjects", "BuyObject", "Essentials", "Persistent"}) do
+        if model:FindFirstChild(marker) then markers += 1 end
+    end
+    return hasOwner and markers >= 2
+end
+
+local function findOwnedBase()
+    -- Prefer the known Tycoons container, but still verify the Owner value.
+    local roots = {}
+    local tycoonRoot = Workspace:FindFirstChild("Tycoon")
+    local tycoons = tycoonRoot and tycoonRoot:FindFirstChild("Tycoons")
+    if not tycoons then
+        for _, child in ipairs(Workspace:GetChildren()) do
+            if child:IsA("Folder") or child:IsA("Model") then
+                local found = child:FindFirstChild("Tycoons")
+                if found then tycoons = found break end
+            end
+        end
+    end
+
+    local candidates = {}
+    if tycoons then
+        for _, child in ipairs(tycoons:GetChildren()) do
+            if isStructurallyTycoon(child) then
+                table.insert(candidates, child)
+            end
+        end
+    end
+
+    -- If the common hierarchy differs, do a bounded yielding traversal.
+    if #candidates == 0 then
+        local queue = Workspace:GetChildren()
+        local index, visited = 1, 0
+        local MAX_NODES = 22000
+        while index <= #queue and visited < MAX_NODES and RUNNING do
+            local obj = queue[index]
+            index += 1
+            visited += 1
+            if (obj:IsA("Model") or obj:IsA("Folder")) and isStructurallyTycoon(obj) then
+                table.insert(candidates, obj)
+            end
+            local ok, children = pcall(function() return obj:GetChildren() end)
+            if ok then
+                for _, child in ipairs(children) do queue[#queue + 1] = child end
+            end
+            if visited % 180 == 0 then task.wait() end
+        end
+    end
+
+    local best, bestScore = nil, -1
+    for _, model in ipairs(candidates) do
+        local ownerValue = readOwnerValue(model)
+        if scalarOwnerMatches(ownerValue) then
+            local score = baseStructureScore(model)
+            if score > bestScore then
+                best, bestScore = model, score
+            end
+        end
+    end
+    return best
+end
+
+--// INTEGRATED SMART SCANNER: VERIFIED OWNER + LIVE HIERARCHY MONITOR
+local function scannerSafeChildren(obj)
+    local ok, children = pcall(function() return obj:GetChildren() end)
+    return ok and children or {}
+end
+
+local function scannerPath(obj, root)
+    local parts, current, depth = {}, obj, 0
+    while current and current ~= root and depth < 24 do
+        table.insert(parts, 1, current.Name)
+        current = current.Parent
+        depth += 1
+    end
+    return table.concat(parts, ".")
+end
+
+local function scannerIsInside(obj, ancestor)
+    local current = obj
+    while current do
+        if current == ancestor then return true end
+        current = current.Parent
+    end
+    return false
+end
+
+local function scannerValueText(obj)
+    if not obj then return "<missing>" end
+    if obj:IsA("ObjectValue") then
+        local ok, value = pcall(function() return obj.Value end)
+        return ok and (value and value.Name or "nil") or "<read error>"
+    elseif obj:IsA("ValueBase") then
+        local ok, value = pcall(function() return obj.Value end)
+        return ok and tostring(value) or "<read error>"
+    end
+    return obj.ClassName
+end
+
+local function scannerFindDirectPath(root, path)
+    local current = root
+    for _, name in ipairs(path) do
+        current = current and current:FindFirstChild(name)
+    end
+    return current
+end
+
+local function scannerPriceFromText(text)
+    local amount, suffix = string.match(tostring(text or ""), "%$%s*([%d,%.]+)%s*([kKmMbB]?)")
+    if not amount then return nil end
+    amount = tonumber((amount:gsub(",", "")))
+    if not amount then return nil end
+    suffix = lower(suffix)
+    if suffix == "k" then amount *= 1000
+    elseif suffix == "m" then amount *= 1000000
+    elseif suffix == "b" then amount *= 1000000000 end
+    return amount
+end
+
+local function scannerGetText(obj, maxCount)
+    local out, queue, index, visited = {}, {obj}, 1, 0
+    while index <= #queue and visited < (maxCount or 60) do
+        local current = queue[index]
+        index += 1
+        visited += 1
+        if current:IsA("TextLabel") or current:IsA("TextButton") or current:IsA("TextBox") then
+            local ok, text = pcall(function() return current.Text end)
+            if ok and text and text ~= "" then table.insert(out, tostring(text)) end
+        end
+        for _, child in ipairs(scannerSafeChildren(current)) do queue[#queue + 1] = child end
+    end
+    return out
+end
+
+local function scannerFindCash()
+    local stats = {LP:FindFirstChild("leaderstats"), LP:FindFirstChild("Stats"), LP:FindFirstChild("stats")}
+    for _, folder in ipairs(stats) do
+        if folder then
+            for _, name in ipairs({"Cash", "Money", "Dollars", "cash", "money"}) do
+                local value = folder:FindFirstChild(name)
+                if value and (value:IsA("NumberValue") or value:IsA("IntValue")) then
+                    return tostring(value.Value) .. " via " .. value:GetFullName()
+                end
+            end
+        end
+    end
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    local cashUi = pg and scannerFindDirectPath(pg, {"UI", "Container", "HUD", "Menu", "HUD", "Left", "CashCurrencyDisplay"})
+    if cashUi then
+        local texts = scannerGetText(cashUi, 40)
+        if #texts > 0 then return table.concat(texts, " | ") .. " via CashCurrencyDisplay" end
+    end
+    return "not identified"
+end
+
+local function scannerCountScope(root, maxNodes, includeLines)
+    if not root then return 0, 0 end
+    local queue = {root}
+    local index, visited, values = 1, 0, 0
+    while index <= #queue and visited < maxNodes do
+        local obj = queue[index]
+        index += 1
+        visited += 1
+        if obj:IsA("ValueBase") then
+            values += 1
+            if includeLines and #includeLines < 90 then
+                table.insert(includeLines, "  " .. scannerPath(obj, SMART_SCANNER_BASE) .. " = " .. scannerValueText(obj))
+            end
+        end
+        for _, child in ipairs(scannerSafeChildren(obj)) do queue[#queue + 1] = child end
+        if visited % 250 == 0 then task.wait() end
+    end
+    return visited, values
+end
+
+local function scannerCollectReport(base)
+    local lines = {}
+    table.insert(lines, "BLOODY HUB | SMART TYCOON SCANNER v6 | READ-ONLY LIVE REPORT")
+    table.insert(lines, "Player=" .. LP.Name .. " | UserId=" .. tostring(LP.UserId) .. " | DisplayName=" .. LP.DisplayName)
+    table.insert(lines, "Time=" .. os.date("%Y-%m-%d %H:%M:%S"))
+    table.insert(lines, "")
+
+    if not base then
+        table.insert(lines, "OWNED BASE: NOT VERIFIED")
+        table.insert(lines, "No base whose Owner value matches LocalPlayer was found.")
+        table.insert(lines, "No verified owned base; no name-based fallback is used.")
+        return table.concat(lines, "\n")
+    end
+
+    SMART_SCANNER_BASE = base
+    local owner, ownerSource = readOwnerValue(base)
+    table.insert(lines, "OWNED BASE: " .. base.Name)
+    table.insert(lines, "Path: " .. base:GetFullName())
+    table.insert(lines, "Owner: " .. tostring(owner and owner.Name or owner) .. " | source=" .. tostring(ownerSource))
+    table.insert(lines, "Owner verified against LocalPlayer: YES")
+
+    local loaded = base:FindFirstChild("Loaded")
+    local teamColor = base:FindFirstChild("TeamColor")
+    table.insert(lines, "Loaded: " .. (loaded and scannerValueText(loaded) or "not found"))
+    table.insert(lines, "TeamColor: " .. (teamColor and scannerValueText(teamColor) or "not found"))
+    table.insert(lines, "Cash: " .. scannerFindCash())
+    table.insert(lines, "")
+
+    local scopeNames = {"Operations", "Resources", "PurchasedObjects", "UnpurchasedButtons", "BuyObject", "Essentials", "Persistent", "Base Floor"}
+    for _, scopeName in ipairs(scopeNames) do
+        local scope = base:FindFirstChild(scopeName)
+        if scope then
+            local direct = #scannerSafeChildren(scope)
+            local nodes, values = scannerCountScope(scope, 4200, nil)
+            table.insert(lines, string.format("SCOPE %s: %s | direct=%d | nodes=%d | ValueBase=%d", scopeName, scope.ClassName, direct, nodes, values))
+
+            if scopeName == "Operations" then
+                local pending, complete, required = 0, 0, 0
+                local shown = 0
+                for _, obj in ipairs(scannerSafeChildren(scope)) do
+                    if obj:IsA("ValueBase") and string.find(lower(obj.Name), "operation", 1, true) then
+                        local current = tonumber(obj.Value) or 0
+                        local need = tonumber(obj:GetAttribute("RequiredAmount")) or 0
+                        if need > 0 then
+                            required += 1
+                            if current >= need then complete += 1 else pending += 1 end
+                        end
+                        if shown < 12 then
+                            table.insert(lines, string.format("  %s: %s / %s | Requirement=%s", obj.Name, tostring(current), tostring(need), tostring(obj:GetAttribute("Requirement"))))
+                            shown += 1
+                        end
+                    end
+                end
+                table.insert(lines, string.format("  Operations progress: %d complete / %d pending / %d tracked", complete, pending, required))
+            elseif scopeName == "Resources" then
+                local valuesList = {}
+                local queue = {scope}
+                local index, visited = 1, 0
+                while index <= #queue and visited < 500 do
+                    local obj = queue[index]
+                    index += 1
+                    visited += 1
+                    if obj:IsA("ValueBase") then
+                        table.insert(valuesList, "  " .. scannerPath(obj, base) .. " = " .. scannerValueText(obj))
+                    end
+                    for _, child in ipairs(scannerSafeChildren(obj)) do queue[#queue + 1] = child end
+                end
+                for i = 1, math.min(#valuesList, 24) do table.insert(lines, valuesList[i]) end
+            elseif scopeName == "PurchasedObjects" then
+                for i, obj in ipairs(scannerSafeChildren(scope)) do
+                    if i <= 30 then table.insert(lines, "  PURCHASED: " .. obj.Name .. " [" .. obj.ClassName .. "]") end
+                end
+                table.insert(lines, "  Note: PurchasedObjects are completed items, never purchase candidates.")
+            elseif scopeName == "UnpurchasedButtons" then
+                local shown = 0
+                for _, model in ipairs(scannerSafeChildren(scope)) do
+                    if shown >= 80 then break end
+                    local texts = scannerGetText(model, 80)
+                    local joined = table.concat(texts, " | ")
+                    local price = scannerPriceFromText(joined)
+                    local touchPart, touchCount = nil, 0
+                    local q, qi, seen = {model}, 1, 0
+                    while qi <= #q and seen < 500 do
+                        local item = q[qi]; qi += 1; seen += 1
+                        if item:IsA("BasePart") then
+                            local transmitter = item:FindFirstChildWhichIsA("TouchTransmitter")
+                            if transmitter or item.Name == "Gradient" then
+                                touchCount += 1
+                                touchPart = touchPart or item
+                            end
+                        end
+                        for _, child in ipairs(scannerSafeChildren(item)) do q[#q + 1] = child end
+                    end
+                    local kind = "cash/unknown"
+                    if string.find(lower(joined), "robux", 1, true) or string.find(joined, "R$", 1, true)
+                        or string.find(lower(model.Name), "gamepass", 1, true)
+                        or string.find(lower(joined), "join the group", 1, true) then
+                        kind = "optional/non-cash"
+                    elseif price then
+                        kind = "cash purchase"
+                    end
+                    table.insert(lines, string.format("  BUTTON: %s | kind=%s | price=%s | touchParts=%d | target=%s | text=%s",
+                        model.Name, kind, tostring(price or "unknown"), touchCount,
+                        touchPart and touchPart.Name or "none", joined ~= "" and joined or "<no text>"))
+                    shown += 1
+                end
+                table.insert(lines, "  Note: this folder contains unpurchased button models; PurchasedObjects contains completed purchases.")
+            elseif scopeName == "BuyObject" then
+                if direct == 0 then
+                    table.insert(lines, "  Empty: no purchase objects currently parented here.")
+                else
+                    for i, obj in ipairs(scannerSafeChildren(scope)) do
+                        if i <= 40 then table.insert(lines, "  BUY OBJECT: " .. scannerPath(obj, base) .. " [" .. obj.ClassName .. "]") end
+                    end
+                end
+            end
+            table.insert(lines, "")
+        else
+            table.insert(lines, "SCOPE " .. scopeName .. ": missing")
+        end
+    end
+
+    -- Find interaction objects and likely pads, excluding PurchasedObjects.
+    table.insert(lines, "INTERACTIONS / PURCHASE CANDIDATES (PurchasedObjects excluded):")
+    local queue = {base}
+    local index, visited = 1, 0
+    local interactionCount, purchaseCount = 0, 0
+    local MAX_BASE_NODES = 12000
+    while index <= #queue and visited < MAX_BASE_NODES do
+        local obj = queue[index]
+        index += 1
+        visited += 1
+        local inPurchased = scannerIsInside(obj, base:FindFirstChild("PurchasedObjects"))
+        if not inPurchased then
+            if obj:IsA("ProximityPrompt") or obj:IsA("ClickDetector") or obj.ClassName == "TouchTransmitter" then
+                interactionCount += 1
+                if interactionCount <= 70 then
+                    local extra = ""
+                    if obj:IsA("ProximityPrompt") then
+                        extra = " Enabled=" .. tostring(obj.Enabled) .. " Action=" .. tostring(obj.ActionText) .. " Object=" .. tostring(obj.ObjectText)
+                    elseif obj:IsA("ClickDetector") then
+                        extra = " MaxActivationDistance=" .. tostring(obj.MaxActivationDistance)
+                    end
+                    table.insert(lines, string.format("  [%02d] %s [%s]%s", interactionCount, scannerPath(obj, base), obj.ClassName, extra))
+                end
+            end
+            if obj:IsA("BasePart") then
+                local n = lower(obj.Name)
+                local likely = string.find(n, "buy", 1, true) or string.find(n, "purchase", 1, true)
+                    or string.find(n, "pad", 1, true) or string.find(n, "upgrade", 1, true)
+                if likely then
+                    local texts = scannerGetText(obj, 35)
+                    local price
+                    for _, text in ipairs(texts) do price = price or scannerPriceFromText(text) end
+                    purchaseCount += 1
+                    if purchaseCount <= 70 then
+                        table.insert(lines, string.format("  PAD [%02d] %s | CanTouch=%s CanCollide=%s | price=%s", purchaseCount, scannerPath(obj, base), tostring(obj.CanTouch), tostring(obj.CanCollide), tostring(price or "unknown")))
+                    end
+                end
+            end
+        end
+        for _, child in ipairs(scannerSafeChildren(obj)) do queue[#queue + 1] = child end
+        if visited % 250 == 0 then task.wait() end
+    end
+    table.insert(lines, "  totals: interactions=" .. interactionCount .. " | likely purchase parts=" .. purchaseCount .. " | scanned nodes=" .. visited)
+    if visited >= MAX_BASE_NODES then table.insert(lines, "  NOTE: node cap reached; scan was bounded to protect client stability.") end
+    table.insert(lines, "")
+
+    -- Rebirth button: verify the exact UI path previously observed, not any text containing 'rebirth'.
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    local exactRebirth = pg and scannerFindDirectPath(pg, {"UI", "Container", "HUD", "Menu", "HUD", "Rebirths", "RebirthButton", "Rebirth"})
+    table.insert(lines, "REBIRTH UI:")
+    if exactRebirth and (exactRebirth:IsA("ImageButton") or exactRebirth:IsA("TextButton")) then
+        table.insert(lines, "  VERIFIED PATH: " .. exactRebirth:GetFullName() .. " | " .. exactRebirth.ClassName .. " | Visible=" .. tostring(exactRebirth.Visible) .. " Active=" .. tostring(exactRebirth.Active))
+    else
+        table.insert(lines, "  Exact known button path not found. No generic 'Rebirth' text is treated as a button.")
+    end
+
+    local rebirthText = pg and scannerFindDirectPath(pg, {"UI", "Container", "HUD", "PlayerList"})
+    if rebirthText then
+        local queue2 = {rebirthText}
+        local idx2, visited2 = 1, 0
+        while idx2 <= #queue2 and visited2 < 1000 do
+            local obj = queue2[idx2]
+            idx2 += 1
+            visited2 += 1
+            if obj.Name == "Rebirths" and (obj:IsA("TextLabel") or obj:IsA("TextButton")) then
+                table.insert(lines, "  Rebirth counter label candidate: " .. tostring(obj.Text) .. " | " .. obj:GetFullName())
+            end
+            for _, child in ipairs(scannerSafeChildren(obj)) do queue2[#queue2 + 1] = child end
+        end
+    end
+
+    table.insert(lines, "")
+    table.insert(lines, "LIVE CHANGES (latest first):")
+    if #SMART_SCANNER_CHANGE_LOG == 0 then table.insert(lines, "  no tracked changes yet") end
+    for i = 1, math.min(#SMART_SCANNER_CHANGE_LOG, 20) do table.insert(lines, "  " .. SMART_SCANNER_CHANGE_LOG[i]) end
+    table.insert(lines, "")
+    table.insert(lines, "Purchase hierarchy note: UnpurchasedButtons contains candidate purchase pads; PurchasedObjects contains completed items.")
+    return table.concat(lines, "\n")
+end
+
+local function scannerPushChange(message)
+    table.insert(SMART_SCANNER_CHANGE_LOG, 1, os.date("%H:%M:%S") .. " " .. message)
+    while #SMART_SCANNER_CHANGE_LOG > 20 do table.remove(SMART_SCANNER_CHANGE_LOG) end
+    SMART_SCANNER_DIRTY = true
+end
+
+local function scannerAttachWatchers(base)
+    for _, connection in ipairs(SMART_SCANNER_CONNECTIONS) do
+        pcall(function() connection:Disconnect() end)
+    end
+    table.clear(SMART_SCANNER_CONNECTIONS)
+    if not base then return end
+
+    local function addConnection(signal, callback)
+        local ok, connection = pcall(function() return signal:Connect(callback) end)
+        if ok and connection then table.insert(SMART_SCANNER_CONNECTIONS, connection) end
+    end
+
+    addConnection(base.DescendantAdded, function(obj)
+        scannerPushChange("ADDED " .. scannerPath(obj, base) .. " [" .. obj.ClassName .. "]")
+    end)
+    addConnection(base.DescendantRemoving, function(obj)
+        scannerPushChange("REMOVED " .. scannerPath(obj, base) .. " [" .. obj.ClassName .. "]")
+    end)
+
+    local watchScopes = {"Operations", "Resources", "PurchasedObjects", "BuyObject", "Essentials"}
+    local watched, queue, index, visited = {}, {base}, 1, 0
+    while index <= #queue and visited < 4000 do
+        local obj = queue[index]
+        index += 1
+        visited += 1
+        if obj:IsA("ValueBase") and not watched[obj] then
+            watched[obj] = true
+            addConnection(obj.Changed, function()
+                scannerPushChange("VALUE " .. scannerPath(obj, base) .. " = " .. scannerValueText(obj))
+            end)
+        end
+        if obj:IsA("ProximityPrompt") then
+            for _, property in ipairs({"Enabled", "ActionText", "ObjectText", "MaxActivationDistance"}) do
+                pcall(function()
+                    addConnection(obj:GetPropertyChangedSignal(property), function()
+                        scannerPushChange("PROMPT " .. property .. " changed: " .. scannerPath(obj, base))
+                    end)
+                end)
+            end
+        end
+        for _, child in ipairs(scannerSafeChildren(obj)) do queue[#queue + 1] = child end
+        if visited % 250 == 0 then task.wait() end
+    end
+end
+
+local function publishScannerReport(report, status)
+    SMART_SCANNER_LAST_REPORT = report or ""
+    if SMART_SCANNER_OUTPUT then SMART_SCANNER_OUTPUT.Text = SMART_SCANNER_LAST_REPORT end
+    if SMART_SCANNER_STATUS then SMART_SCANNER_STATUS.Text = status or "Live scan updated." end
+end
+
+local function runSmartScanner(force)
+    if SMART_SCANNER_BUSY or not RUNNING then return SMART_SCANNER_LAST_REPORT end
+    SMART_SCANNER_BUSY = true
+    if SMART_SCANNER_STATUS then SMART_SCANNER_STATUS.Text = "Scanning Workspace for a base owned by " .. LP.Name .. "..." end
+    local base = SMART_SCANNER_BASE
+    local owner = base and readOwnerValue(base) or nil
+    if not base or not base.Parent or not scalarOwnerMatches(owner) or force then
+        base = findOwnedBase()
+    end
+    if base ~= SMART_SCANNER_BASE then
+        SMART_SCANNER_BASE = base
+        scannerAttachWatchers(base)
+    end
+    local ok, report = pcall(scannerCollectReport, base)
+    if ok then
+        local status = base and ("OWNED BASE: " .. base.Name .. " | LIVE WATCH " .. (S.LiveScanner and "ON" or "OFF")) or "NO VERIFIED OWNED BASE"
+        publishScannerReport(report, status)
+    else
+        publishScannerReport("Scanner error: " .. tostring(report), "Scanner error")
+    end
+    SMART_SCANNER_LAST_SCAN = os.clock()
+    SMART_SCANNER_DIRTY = false
+    SMART_SCANNER_BUSY = false
+    return SMART_SCANNER_LAST_REPORT
+end
+
+RUN_SMART_SCAN = runSmartScanner
+-- Live watcher refresh: event-driven changes plus a slow safety rescan.
+task.spawn(function()
+    local lastFallback = 0
+    while RUNNING do
+        task.wait(1)
+        if S.LiveScanner and not SMART_SCANNER_BUSY then
+            if SMART_SCANNER_DIRTY and os.clock() - SMART_SCANNER_LAST_SCAN >= 1.5 then
+                runSmartScanner(false)
+            elseif os.clock() - lastFallback >= 12 then
+                lastFallback = os.clock()
+                runSmartScanner(false)
+            end
+        end
+    end
+end)
+
+--// MOVEMENT
+local function getLocalCharacterParts()
+    local char = LP.Character
+    if not char then return nil end
+    local hum = getHumanoid(char)
+    local root = getRoot(char)
+    return char, hum, root
+end
+
+local function stopFly()
+    local char, hum, root = getLocalCharacterParts()
+    safeDestroy(FLY_BODY_VELOCITY); FLY_BODY_VELOCITY = nil
+    safeDestroy(FLY_BODY_GYRO); FLY_BODY_GYRO = nil
+    if hum then
+        if FLY_OLD_AUTOROTATE ~= nil then hum.AutoRotate = FLY_OLD_AUTOROTATE end
+        if hum.Health > 0 then hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+    end
+    FLY_HUMANOID = nil
+    FLY_OLD_AUTOROTATE = nil
+end
+
+local function startFly()
+    stopFly()
+    local char, hum, root = getLocalCharacterParts()
+    if not char or not hum or not root then return end
+    FLY_HUMANOID = hum
+    FLY_OLD_AUTOROTATE = hum.AutoRotate
+    hum.AutoRotate = false
+
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "BloodyHub_FlyVelocity"
+    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    bv.P = 1e5
+    bv.Velocity = Vector3.zero
+    bv.Parent = root
+    FLY_BODY_VELOCITY = bv
+
+    local bg = Instance.new("BodyGyro")
+    bg.Name = "BloodyHub_FlyGyro"
+    bg.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+    bg.P = 1e5
+    bg.CFrame = Workspace.CurrentCamera.CFrame
+    bg.Parent = root
+    FLY_BODY_GYRO = bg
+end
+
+local function updateFly(camera)
+    if not S.Fly then
+        if FLY_BODY_VELOCITY or FLY_BODY_GYRO then stopFly() end
+        return
+    end
+    if not FLY_BODY_VELOCITY or not FLY_BODY_GYRO or not FLY_BODY_VELOCITY.Parent then startFly() end
+    local bv, bg = FLY_BODY_VELOCITY, FLY_BODY_GYRO
+    if not bv or not bg then return end
+
+    local direction = Vector3.zero
+    local cf = camera.CFrame
+    if UIS:IsKeyDown(Enum.KeyCode.W) then direction += cf.LookVector end
+    if UIS:IsKeyDown(Enum.KeyCode.S) then direction -= cf.LookVector end
+    if UIS:IsKeyDown(Enum.KeyCode.D) then direction += cf.RightVector end
+    if UIS:IsKeyDown(Enum.KeyCode.A) then direction -= cf.RightVector end
+    if UIS:IsKeyDown(FLY_KEY_UP) then direction += Vector3.new(0, 1, 0) end
+    if UIS:IsKeyDown(FLY_KEY_DOWN) then direction -= Vector3.new(0, 1, 0) end
+
+    if direction.Magnitude > 0 then direction = direction.Unit * S.FlySpeed end
+    bv.Velocity = direction
+    bg.CFrame = cf
+end
+
+local function updateNoClip()
+    local char = LP.Character
+    if not char then return end
+    if S.NoClip then
+        for _, obj in ipairs(char:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                if NOCLIP_OLD[obj] == nil then NOCLIP_OLD[obj] = obj.CanCollide end
+                obj.CanCollide = false
+            end
+        end
+    else
+        for part, old in pairs(NOCLIP_OLD) do
+            if part and part.Parent then pcall(function() part.CanCollide = old end) end
+            NOCLIP_OLD[part] = nil
+        end
+    end
+end
+
+local function updateWalkSpeed()
+    local _, hum = getLocalCharacterParts()
+    if not hum then return end
+
+    -- Crucial: when custom speed is OFF, do not write WalkSpeed at all.
+    -- War Tycoon's own LeftShift sprint controller must remain in control.
+    if not S.SpeedEnabled then return end
+
+    local targetSpeed = S.WalkSpeed
+    if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then
+        targetSpeed = targetSpeed * S.SprintMultiplier
+    end
+
+    if math.abs(hum.WalkSpeed - targetSpeed) > 0.1 then
+        hum.WalkSpeed = targetSpeed
+    end
+end
+
+--// CLIENT-SIDE EXPLOSIVE-WEAPON ACTIVATION EXPERIMENT
+local function isExplosiveWeapon(tool)
+    if not tool then return false end
+
+    local name = lower(tool.Name)
+    local weaponType = lower(tool:GetAttribute("WeaponType") or "")
+    local explosiveAttribute = tool:GetAttribute("Explosive")
+    local combined = name .. " " .. weaponType
+
+    if explosiveAttribute == true then return true end
+    if containsAny(combined, {
+        "rpg", "rocket", "launcher", "bazooka",
+        "explosive sniper", "explosive", "anti materiel", "anti-materiel",
+        "m107", "barrett"
+    }) then
+        return true
+    end
+
+    return false
+end
+
+local function updateWeaponActivation()
+    if not S.ExplosiveRapidFire then return end
+
+    local char = LP.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if not tool or not isExplosiveWeapon(tool) then return end
+
+    if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+        local now = os.clock()
+        if now - LAST_RAPID_FIRE >= S.RapidFireInterval then
+            LAST_RAPID_FIRE = now
+            pcall(function()
+                -- Re-enable locally and repeat Tool activation. This does not
+                -- change server-side ammo, bolt-action, reload or cooldown state.
+                tool.Enabled = true
+                tool:Activate()
+            end)
+        end
+    end
+end
+
+--// PLAYER CONNECTION CLEANUP
+track(Players.PlayerRemoving, function(player)
+    removePlayerVisual(player)
+    if DAMAGE_CONNECTIONS and DAMAGE_CONNECTIONS[player] then
+        pcall(function() DAMAGE_CONNECTIONS[player]:Disconnect() end)
+        DAMAGE_CONNECTIONS[player] = nil
+    end
+    if AIM_LOCK == player then AIM_LOCK = nil end
+end)
+
+--// MAIN RENDER LOOP
+local RENDER_NAME = "BloodyHub_MainLoop"
+pcall(function() RunService:UnbindFromRenderStep(RENDER_NAME) end)
+RunService:BindToRenderStep(RENDER_NAME, Enum.RenderPriority.Camera.Value + 1, function(dt)
+    if not RUNNING then return end
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+
+    local mousePos = getMouseViewportPosition()
+    local char, hum, root = getLocalCharacterParts()
+
+    -- Player visuals are intentionally throttled; rebuilding skeleton/box labels at 60+ FPS
+    -- can overwhelm executor UI bridges on large servers.
+    PLAYER_VISUAL_CLOCK += math.min(dt or 0, 0.25)
+    if PLAYER_VISUAL_CLOCK >= PLAYER_VISUAL_INTERVAL then
+        PLAYER_VISUAL_CLOCK = 0
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LP then
+                local ok, err = pcall(updatePlayerESP, player, camera, root)
+                if not ok and not RENDER_ERROR_REPORTED then
+                    RENDER_ERROR_REPORTED = true
+                    warn("[BLOODY HUB] Player ESP update error: " .. tostring(err))
+                end
+            end
+        end
+    end
+
+    -- FOV ring follows the cursor used for target selection.
+    if not _G.BloodyHubFOVRing then
+        local ring = Instance.new("Frame")
+        ring.Name = "BloodyHubFOVRing"
+        ring.AnchorPoint = Vector2.new(0.5, 0.5)
+        ring.BackgroundTransparency = 1
+        ring.BorderSizePixel = 0
+        ring.ZIndex = 30
+        ring.Parent = GUI
+        Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(230, 40, 52)
+        stroke.Thickness = 1.5
+        stroke.Parent = ring
+        _G.BloodyHubFOVRing = ring
+    end
+    local ring = _G.BloodyHubFOVRing
+    if ring then
+        ring.Position = UDim2.fromOffset(mousePos.X, mousePos.Y)
+        ring.Size = UDim2.fromOffset(S.AimFOV * 2, S.AimFOV * 2)
+        ring.Visible = S.FOVCircle and S.Aimbot
+    end
+
+    -- Targeting: locked player remains selected while key is held.
+    local okAim, errAim = pcall(updateAimbot, camera, mousePos)
+    if not okAim and not RENDER_ERROR_REPORTED then
+        RENDER_ERROR_REPORTED = true
+        warn("[BLOODY HUB] Aim update error: " .. tostring(errAim))
+    end
+
+    -- Movement: flight direction remains frame-based; expensive character scans are throttled.
+    updateFly(camera)
+    MOVEMENT_CLOCK += math.min(dt or 0, 0.25)
+    if MOVEMENT_CLOCK >= MOVEMENT_INTERVAL then
+        MOVEMENT_CLOCK = 0
+        local okNoClip, errNoClip = pcall(updateNoClip)
+        local okSpeed, errSpeed = pcall(updateWalkSpeed)
+        if (not okNoClip or not okSpeed) and not RENDER_ERROR_REPORTED then
+            RENDER_ERROR_REPORTED = true
+            warn("[BLOODY HUB] Movement update error: " .. tostring(errNoClip or errSpeed))
+        end
+    end
+
+    -- Weapon activation experiment
+    updateWeaponActivation()
+
+    -- Keep world labels synchronized with their toggles.
+    for _, data in pairs(VEHICLE_DRAW) do
+        if data.Billboard then data.Billboard.Enabled = S.VehicleESP end
+    end
+    for _, data in pairs(BASE_DRAW) do
+        if data.Billboard then data.Billboard.Enabled = S.BaseESP end
+    end
+
+    -- World scans run only when enabled and stay outside the render callback.
+    if S.VehicleESP or S.VehicleHealth or S.BaseESP then
+        WORLD_SCAN_CLOCK += dt
+        if WORLD_SCAN_CLOCK >= WORLD_SCAN_INTERVAL then
+            WORLD_SCAN_CLOCK = 0
+            if not _G.BloodyHubWorldScanBusy then
+                _G.BloodyHubWorldScanBusy = true
+                local scanVehiclesNow = S.VehicleESP or S.VehicleHealth
+                local scanBasesNow = S.BaseESP
+                task.spawn(function()
+                    if scanVehiclesNow and RUNNING then
+                        pcall(scanVehicles)
+                    end
+                    if scanBasesNow and RUNNING then
+                        task.wait(1.5)
+                        pcall(scanBases)
+                    end
+                    _G.BloodyHubWorldScanBusy = nil
+                end)
+            end
+        end
+    else
+        WORLD_SCAN_CLOCK = 0
+    end
+end)
+
+--// UNLOAD
+local function unload()
+    if not RUNNING then return end
+    RUNNING = false
+    AIM_HELD = false
+    AIM_LOCK = nil
+
+    pcall(function() RunService:UnbindFromRenderStep(RENDER_NAME) end)
+    stopFly()
+
+    for part, old in pairs(NOCLIP_OLD) do
+        if part and part.Parent then pcall(function() part.CanCollide = old end) end
+    end
+    NOCLIP_OLD = {}
+
+    for _, c in ipairs(CONNECTIONS) do pcall(function() c:Disconnect() end) end
+    for _, c in ipairs(SMART_SCANNER_CONNECTIONS) do pcall(function() c:Disconnect() end) end
+    table.clear(SMART_SCANNER_CONNECTIONS)
+    for player in pairs(PLAYER_DRAW) do removePlayerVisual(player) end
+    for _, data in pairs(VEHICLE_DRAW) do safeDestroy(data.Billboard) end
+    for _, data in pairs(BASE_DRAW) do safeDestroy(data.Billboard) end
+    VEHICLE_DRAW = {}
+    BASE_DRAW = {}
+    safeDestroy(GUI)
+    if _G.BloodyHubFOVRing then safeDestroy(_G.BloodyHubFOVRing); _G.BloodyHubFOVRing = nil end
+
+    ENV.BloodyHubUnload = nil
+    ENV.BloodyHubStop = nil
+end
+
+ENV.BloodyHubUnload = unload
+ENV.BloodyHubStop = unload
+
+print("[BLOODY HUB v1.6.2 CLASSIC] Loaded. Auto Rebirth removed; Combat, Visuals, World, Movement and read-only Scanner retained.")
