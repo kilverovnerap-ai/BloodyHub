@@ -1,4 +1,3 @@
-
 --[[
 BLOODY HUB v1.6.5 CLASSIC | WAR TYCOON
 Xeno client-side injection script.
@@ -6,8 +5,7 @@ No external loadstring or remote code loading.
 
 Combat:
   Camera aimbot, Head/Torso selection, FOV, team check,
-  wall check, configurable hold key, explosive rapid activation,
-  client-side ammo and reload modifications.
+  wall check, configurable hold key.
 
 Visuals:
   Optimized Player ESP, 2D box, red Highlight, R6/R15 skeleton,
@@ -57,12 +55,10 @@ local DAMAGE_CONNECTIONS = {}
 local WORLD_SCAN_CLOCK = 0
 local PLAYER_VISUAL_CLOCK = 0
 local MOVEMENT_CLOCK = 0
-local WEAPON_SCAN_CLOCK = 0
 
 local PLAYER_VISUAL_INTERVAL = 0.075
 local MOVEMENT_INTERVAL = 0.10
 local WORLD_SCAN_INTERVAL = 30
-local WEAPON_SCAN_INTERVAL = 0.15
 
 local RENDER_ERROR_REPORTED = false
 local AIM_HELD = false
@@ -80,7 +76,6 @@ local FLY_HUMANOID
 local FLY_OLD_AUTOROTATE
 
 local NOCLIP_OLD = {}
-local LAST_RAPID_FIRE = 0
 local SELECTED_TAB = "Combat"
 
 --// SETTINGS
@@ -92,9 +87,6 @@ local S = {
     AimSmoothness = 1,
     TeamCheck = false,
     WallCheck = false,
-
-    InfiniteAmmo = false,
-    NoReload = false,
 
     PlayerESP = false,
     BoxESP = true,
@@ -115,10 +107,7 @@ local S = {
     NoClip = false,
     SpeedEnabled = false,
     WalkSpeed = 28,
-    SprintMultiplier = 1.35,
-
-    ExplosiveRapidFire = false,
-    RapidFireInterval = 0.12
+    SprintMultiplier = 1.35
 }
 
 --// UTILITIES
@@ -563,26 +552,6 @@ addToggle("Combat", "FOV circle", "FOVCircle")
 addStepper("Combat", "FOV radius", "AimFOV", 25, 50, 600)
 addStepper("Combat", "Smoothness (1 = hard lock)", "AimSmoothness", 1, 1, 20)
 
-addSection("Combat", "Explosive weapons")
-addToggle("Combat", "Explosive rapid fire (RPG + sniper)", "ExplosiveRapidFire")
-addStepper("Combat", "Activation interval", "RapidFireInterval", 0.02, 0.06, 0.5)
-
-addInfo(
-    "Combat",
-    "Repeats local Tool activation for recognized explosive weapons. Server-side ammo, reload and cooldown checks still control actual shots.",
-    50
-)
-
-addSection("Combat", "Local weapon modifications")
-addToggle("Combat", "Infinite Ammo (client-side)", "InfiniteAmmo")
-addToggle("Combat", "No Reload (client-side)", "NoReload")
-
-addInfo(
-    "Combat",
-    "These options only modify replicated client-side weapon values when available. They cannot guarantee server-side ammo or reload changes.",
-    50
-)
-
 --// VISUALS PAGE
 addSection("Visuals", "Optimized player ESP")
 addToggle("Visuals", "Player ESP master", "PlayerESP")
@@ -649,7 +618,7 @@ end, Color3.fromRGB(115, 25, 37))
 
 addInfo(
     "Settings",
-    "Rapid fire repeats local Tool activation only; server-side cooldown/ammo validation remains authoritative. HP LOSS is observed health change, not verified attacker damage.",
+    "HP LOSS is observed health change, not verified attacker damage.",
     85
 )
 
@@ -2009,145 +1978,6 @@ local function updateWalkSpeed()
     end
 end
 
---// EXPLOSIVE WEAPON ACTIVATION
-local function isExplosiveWeapon(tool)
-    if not tool then
-        return false
-    end
-
-    local name = lower(tool.Name)
-    local weaponType = lower(tool:GetAttribute("WeaponType") or "")
-    local explosiveAttribute = tool:GetAttribute("Explosive")
-
-    local combined = name .. " " .. weaponType
-
-    if explosiveAttribute == true then
-        return true
-    end
-
-    return containsAny(combined, {
-        "rpg",
-        "rocket",
-        "launcher",
-        "bazooka",
-        "explosive sniper",
-        "explosive",
-        "anti materiel",
-        "anti-materiel",
-        "m107",
-        "barrett"
-    })
-end
-
-local function updateWeaponActivation()
-    if not S.ExplosiveRapidFire then
-        return
-    end
-
-    local character = LP.Character
-    local tool = character and character:FindFirstChildOfClass("Tool")
-
-    if not tool or not isExplosiveWeapon(tool) then
-        return
-    end
-
-    if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
-        local now = os.clock()
-
-        if now - LAST_RAPID_FIRE >= S.RapidFireInterval then
-            LAST_RAPID_FIRE = now
-
-            pcall(function()
-                tool.Enabled = true
-                tool:Activate()
-            end)
-        end
-    end
-end
-
---// CLIENT-SIDE WEAPON MODIFICATIONS
-local AMMO_NAMES = {
-    ammo = true,
-    currentammo = true,
-    ammunition = true,
-    bullets = true,
-    magazineammo = true,
-    clipammo = true,
-    reserveammo = true,
-    spareammo = true,
-    storedammo = true,
-    magammo = true
-}
-
-local RELOAD_NAMES = {
-    reloading = true,
-    isreloading = true,
-    reloadactive = true,
-    reloadinprogress = true
-}
-
-local function normalizeWeaponName(name)
-    return lower(name):gsub("[%s_%-]", "")
-end
-
-local function modifyWeaponValue(obj)
-    local name = normalizeWeaponName(obj.Name)
-
-    if S.InfiniteAmmo and AMMO_NAMES[name] then
-        if obj:IsA("IntValue") or obj:IsA("NumberValue") then
-            local ok, current = pcall(function()
-                return obj.Value
-            end)
-
-            if ok and type(current) == "number" and current < 999999 then
-                pcall(function()
-                    obj.Value = 999999
-                end)
-            end
-        end
-    end
-
-    if S.NoReload and RELOAD_NAMES[name] and obj:IsA("BoolValue") then
-        pcall(function()
-            obj.Value = false
-        end)
-    end
-end
-
-local function updateLocalWeaponMods()
-    if not S.InfiniteAmmo and not S.NoReload then
-        return
-    end
-
-    local character = LP.Character
-    if not character then return end
-
-    local tool = character:FindFirstChildOfClass("Tool")
-    if not tool then return end
-
-    for _, obj in ipairs(tool:GetDescendants()) do
-        modifyWeaponValue(obj)
-    end
-
-    if S.InfiniteAmmo then
-        for attributeName, attributeValue in pairs(tool:GetAttributes()) do
-            local name = normalizeWeaponName(attributeName)
-
-            if AMMO_NAMES[name] and type(attributeValue) == "number" then
-                pcall(function()
-                    tool:SetAttribute(attributeName, 999999)
-                end)
-            end
-        end
-    end
-
-    if S.NoReload then
-        pcall(function()
-            tool.Enabled = true
-        end)
-    end
-end
-
 --// PLAYER CLEANUP
 track(Players.PlayerRemoving, function(player)
     removePlayerVisual(player)
@@ -2262,17 +2092,6 @@ RunService:BindToRenderStep(
                 )
             end
         end
-
-        -- THROTTLED WEAPON MODIFICATIONS
-        WEAPON_SCAN_CLOCK += math.min(dt or 0, 0.25)
-
-        if WEAPON_SCAN_CLOCK >= WEAPON_SCAN_INTERVAL then
-            WEAPON_SCAN_CLOCK = 0
-            pcall(updateLocalWeaponMods)
-        end
-
-        -- RAPID ACTIVATION
-        pcall(updateWeaponActivation)
 
         -- KEEP WORLD LABELS SYNCHRONIZED
         for _, data in pairs(VEHICLE_DRAW) do
