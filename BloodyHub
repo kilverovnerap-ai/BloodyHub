@@ -1,24 +1,26 @@
 --[[
-BLOODY HUB v1.6.3 CLASSIC | WAR TYCOON
-Client-side test script. No external loadstring or remote code loading.
+BLOODY HUB v1.6.4 CLASSIC | WAR TYCOON
+Xeno client-side injection script.
+No external loadstring or remote code loading.
 
-Includes:
-  Combat: target lock aimbot, Head/Torso selection, FOV, team check,
-          configurable hold key, optional local rapid activation tests.
-  Visuals: player box, red Highlight, skeleton, health, name, distance,
-           enemy equipped-tool label, damage indicator.
-  World: heuristic vehicle and base labels (game hierarchy may differ).
-  Movement: Fly, NoClip, local WalkSpeed control.
-  UI: tabs, draggable window, RightShift show/hide, X unload.
-  Auto Rebirth and Smart Scanner removed in v1.6.3 Classic.
+Combat:
+  Camera aimbot, Head/Torso selection, FOV, team check,
+  wall check, configurable hold key, explosive rapid activation.
 
-Notes:
-  - Vehicle/base discovery is heuristic because the exact purchased-place hierarchy
-    is not available to this script. It searches common names and Seat instances.
-  - RPG/sniper rapid activation and Tool.Enabled reset are client-side experiments;
-    server-side weapon cooldown/reload validation cannot be universally bypassed.
-  - ESP is throttled and disabled initially; enable it after the menu appears.
-  - Aimbot turns the local camera toward the selected player's chosen body part.
+Visuals:
+  Optimized Player ESP, 2D box, red Highlight, R6/R15 skeleton,
+  health, name, distance, equipped weapon, observed HP loss.
+
+World:
+  Vehicle ESP, vehicle health, base ESP.
+
+Movement:
+  Fly, NoClip, WalkSpeed, SprintMultiplier.
+
+UI:
+  Tabs, draggable window, RightShift show/hide, X unload.
+
+Auto Rebirth and Smart Scanner are not included.
 ]]
 
 --// SERVICES
@@ -29,13 +31,19 @@ local GuiService = game:GetService("GuiService")
 local Workspace = game:GetService("Workspace")
 local LP = Players.LocalPlayer
 
---// EXECUTOR ENVIRONMENT / RELOAD CLEANUP
+--// EXECUTOR ENVIRONMENT
 local ENV = _G
 pcall(function()
-    if type(getgenv) == "function" then ENV = getgenv() end
+    if type(getgenv) == "function" then
+        ENV = getgenv()
+    end
 end)
-if ENV.BloodyHubUnload then pcall(ENV.BloodyHubUnload) end
 
+if ENV.BloodyHubUnload then
+    pcall(ENV.BloodyHubUnload)
+end
+
+--// GLOBAL STATE
 local RUNNING = true
 local CONNECTIONS = {}
 local PLAYER_DRAW = {}
@@ -43,25 +51,30 @@ local VEHICLE_DRAW = {}
 local BASE_DRAW = {}
 local DAMAGE_STATE = {}
 local DAMAGE_CONNECTIONS = {}
+
 local WORLD_SCAN_CLOCK = 0
-local DAMAGE_SCAN_CLOCK = 0
 local PLAYER_VISUAL_CLOCK = 0
-local PLAYER_VISUAL_INTERVAL = 0.12 -- about 8 updates/sec, far lighter than per-frame ESP
 local MOVEMENT_CLOCK = 0
+
+local PLAYER_VISUAL_INTERVAL = 0.075
 local MOVEMENT_INTERVAL = 0.10
 local WORLD_SCAN_INTERVAL = 30
+
 local RENDER_ERROR_REPORTED = false
 local AIM_HELD = false
 local AIM_LOCK = nil
 local AIM_KEY_CAPTURE = false
 local AIM_KEY = "MouseButton2"
+
 local MENU_KEY = Enum.KeyCode.RightShift
 local FLY_KEY_UP = Enum.KeyCode.Space
 local FLY_KEY_DOWN = Enum.KeyCode.LeftControl
-local FLY_BODY_VELOCITY = nil
-local FLY_BODY_GYRO = nil
-local FLY_HUMANOID = nil
-local FLY_OLD_AUTOROTATE = nil
+
+local FLY_BODY_VELOCITY
+local FLY_BODY_GYRO
+local FLY_HUMANOID
+local FLY_OLD_AUTOROTATE
+
 local NOCLIP_OLD = {}
 local LAST_RAPID_FIRE = 0
 local SELECTED_TAB = "Combat"
@@ -72,11 +85,11 @@ local S = {
     AimPart = "Head",
     AimFOV = 160,
     FOVCircle = true,
-    AimSmoothness = 1, -- 1 = hard lock
+    AimSmoothness = 1,
     TeamCheck = false,
     WallCheck = false,
 
-    PlayerESP = false, -- enable manually after the menu loads
+    PlayerESP = false,
     BoxESP = true,
     PlayerHighlight = true,
     SkeletonESP = true,
@@ -97,43 +110,58 @@ local S = {
     WalkSpeed = 28,
     SprintMultiplier = 1.35,
 
-    -- One combined toggle for RPG + explosive sniper tools.
     ExplosiveRapidFire = false,
-    RapidFireInterval = 0.12,
-
+    RapidFireInterval = 0.12
 }
 
 --// UTILITIES
 local function track(signal, callback)
-    local c = signal:Connect(callback)
-    table.insert(CONNECTIONS, c)
-    return c
+    local connection = signal:Connect(callback)
+    table.insert(CONNECTIONS, connection)
+    return connection
 end
 
 local function safeDestroy(obj)
-    if obj then pcall(function() obj:Destroy() end) end
-end
-
-local function lower(s)
-    return string.lower(tostring(s or ""))
-end
-
-local function containsAny(s, words)
-    s = lower(s)
-    for _, word in ipairs(words) do
-        if string.find(s, word, 1, true) then return true end
+    if obj then
+        pcall(function()
+            obj:Destroy()
+        end)
     end
+end
+
+local function lower(value)
+    return string.lower(tostring(value or ""))
+end
+
+local function containsAny(value, words)
+    value = lower(value)
+
+    for _, word in ipairs(words) do
+        if string.find(value, word, 1, true) then
+            return true
+        end
+    end
+
     return false
 end
 
 local function getMouseViewportPosition()
-    local p = UIS:GetMouseLocation()
+    local position = UIS:GetMouseLocation()
     local inset = GuiService:GetGuiInset()
-    return Vector2.new(p.X - inset.X, p.Y - inset.Y)
+
+    return Vector2.new(
+        position.X - inset.X,
+        position.Y - inset.Y
+    )
 end
 
-local function colorHex(c)
-    return string.format("#%02X%02X%02X", math.floor(c.R * 255), math.floor(c.G * 255), math.floor(c.B * 255))
+local function colorHex(color)
+    return string.format(
+        "#%02X%02X%02X",
+        math.floor(color.R * 255),
+        math.floor(color.G * 255),
+        math.floor(color.B * 255)
+    )
 end
 
 local function getCharacter(player)
@@ -145,14 +173,19 @@ local function getHumanoid(character)
 end
 
 local function getRoot(character)
-    return character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Torso"))
+    return character and (
+        character:FindFirstChild("HumanoidRootPart")
+        or character:FindFirstChild("Torso")
+    )
 end
 
 local function getAimPart(character)
     if not character then return nil end
+
     if S.AimPart == "Head" then
         return character:FindFirstChild("Head") or getRoot(character)
     end
+
     return character:FindFirstChild("UpperTorso")
         or character:FindFirstChild("Torso")
         or character:FindFirstChild("HumanoidRootPart")
@@ -161,42 +194,54 @@ end
 local function isTeammate(player)
     if not S.TeamCheck then return false end
     if not LP.Team or not player.Team then return false end
+
     return LP.Team == player.Team
 end
 
 local function getEquippedTool(player)
     local character = getCharacter(player)
-    if not character then return nil end
-    return character:FindFirstChildOfClass("Tool")
+    return character and character:FindFirstChildOfClass("Tool")
 end
 
 local function getAimKeyName()
-    return AIM_KEY == "MouseButton2" and "Right Mouse" or tostring(AIM_KEY):gsub("Enum.KeyCode.", "")
+    if AIM_KEY == "MouseButton2" then
+        return "Right Mouse"
+    end
+
+    return tostring(AIM_KEY):gsub("Enum.KeyCode.", "")
 end
 
 local function keyMatches(input, keyName)
-    if keyName == "MouseButton1" then return input.UserInputType == Enum.UserInputType.MouseButton1 end
-    if keyName == "MouseButton2" then return input.UserInputType == Enum.UserInputType.MouseButton2 end
-    if keyName == "MouseButton3" then return input.UserInputType == Enum.UserInputType.MouseButton3 end
-    return input.KeyCode and input.KeyCode.Name == keyName
-end
+    if keyName == "MouseButton1" then
+        return input.UserInputType == Enum.UserInputType.MouseButton1
+    elseif keyName == "MouseButton2" then
+        return input.UserInputType == Enum.UserInputType.MouseButton2
+    elseif keyName == "MouseButton3" then
+        return input.UserInputType == Enum.UserInputType.MouseButton3
+    end
 
-local function safeSetVisible(obj, visible)
-    if obj then pcall(function() obj.Visible = visible end) end
+    return input.KeyCode and input.KeyCode.Name == keyName
 end
 
 --// GUI ROOT
 local GUI_PARENT
+
 pcall(function()
-    if type(gethui) == "function" then GUI_PARENT = gethui() end
+    if type(gethui) == "function" then
+        GUI_PARENT = gethui()
+    end
 end)
+
 if not GUI_PARENT then
     local ok = pcall(function()
         local test = Instance.new("Folder")
         test.Parent = game:GetService("CoreGui")
         test:Destroy()
     end)
-    if ok then GUI_PARENT = game:GetService("CoreGui") else GUI_PARENT = LP:WaitForChild("PlayerGui") end
+
+    GUI_PARENT = ok
+        and game:GetService("CoreGui")
+        or LP:WaitForChild("PlayerGui")
 end
 
 local GUI = Instance.new("ScreenGui")
@@ -207,6 +252,7 @@ GUI.DisplayOrder = 99999
 GUI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 GUI.Parent = GUI_PARENT
 
+--// WINDOW
 local WINDOW = Instance.new("Frame")
 WINDOW.Name = "Window"
 WINDOW.Size = UDim2.fromOffset(590, 485)
@@ -215,6 +261,7 @@ WINDOW.BackgroundColor3 = Color3.fromRGB(13, 14, 18)
 WINDOW.BorderSizePixel = 0
 WINDOW.Active = true
 WINDOW.Parent = GUI
+
 Instance.new("UICorner", WINDOW).CornerRadius = UDim.new(0, 10)
 
 local WINDOW_STROKE = Instance.new("UIStroke")
@@ -227,6 +274,7 @@ HEADER.Size = UDim2.new(1, 0, 0, 43)
 HEADER.BackgroundColor3 = Color3.fromRGB(29, 15, 20)
 HEADER.BorderSizePixel = 0
 HEADER.Parent = WINDOW
+
 Instance.new("UICorner", HEADER).CornerRadius = UDim.new(0, 10)
 
 local TITLE = Instance.new("TextLabel")
@@ -262,6 +310,7 @@ CLOSE.TextColor3 = Color3.new(1, 1, 1)
 CLOSE.Font = Enum.Font.GothamBold
 CLOSE.TextSize = 14
 CLOSE.Parent = HEADER
+
 Instance.new("UICorner", CLOSE).CornerRadius = UDim.new(0, 6)
 
 local SIDEBAR = Instance.new("Frame")
@@ -270,6 +319,7 @@ SIDEBAR.Size = UDim2.new(0, 128, 1, -63)
 SIDEBAR.BackgroundColor3 = Color3.fromRGB(19, 20, 25)
 SIDEBAR.BorderSizePixel = 0
 SIDEBAR.Parent = WINDOW
+
 Instance.new("UICorner", SIDEBAR).CornerRadius = UDim.new(0, 8)
 
 local CONTENT = Instance.new("Frame")
@@ -278,11 +328,13 @@ CONTENT.Size = UDim2.new(1, -158, 1, -63)
 CONTENT.BackgroundColor3 = Color3.fromRGB(17, 18, 23)
 CONTENT.BorderSizePixel = 0
 CONTENT.Parent = WINDOW
+
 Instance.new("UICorner", CONTENT).CornerRadius = UDim.new(0, 8)
 
 local PAGES = {}
 local TAB_BUTTONS = {}
 
+--// UI HELPERS
 local function makePage(name)
     local page = Instance.new("ScrollingFrame")
     page.Name = name .. "Page"
@@ -292,8 +344,8 @@ local function makePage(name)
     page.BorderSizePixel = 0
     page.ScrollBarThickness = 3
     page.ScrollBarImageColor3 = Color3.fromRGB(145, 42, 52)
-    page.CanvasSize = UDim2.new(0, 0, 0, 0)
     page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
     page.Visible = false
     page.Parent = CONTENT
 
@@ -315,10 +367,21 @@ end
 
 local function switchTab(name)
     SELECTED_TAB = name
-    for n, page in pairs(PAGES) do page.Visible = (n == name) end
-    for n, button in pairs(TAB_BUTTONS) do
-        button.BackgroundColor3 = (n == name) and Color3.fromRGB(104, 27, 38) or Color3.fromRGB(31, 32, 38)
-        button.TextColor3 = (n == name) and Color3.new(1, 1, 1) or Color3.fromRGB(175, 175, 180)
+
+    for pageName, page in pairs(PAGES) do
+        page.Visible = pageName == name
+    end
+
+    for buttonName, button in pairs(TAB_BUTTONS) do
+        local selected = buttonName == name
+
+        button.BackgroundColor3 = selected
+            and Color3.fromRGB(104, 27, 38)
+            or Color3.fromRGB(31, 32, 38)
+
+        button.TextColor3 = selected
+            and Color3.new(1, 1, 1)
+            or Color3.fromRGB(175, 175, 180)
     end
 end
 
@@ -334,8 +397,13 @@ local function createTab(name, iconText, order)
     button.Font = Enum.Font.GothamSemibold
     button.TextSize = 12
     button.Parent = SIDEBAR
+
     Instance.new("UICorner", button).CornerRadius = UDim.new(0, 6)
-    button.Activated:Connect(function() switchTab(name) end)
+
+    button.Activated:Connect(function()
+        switchTab(name)
+    end)
+
     TAB_BUTTONS[name] = button
     makePage(name)
 end
@@ -368,22 +436,30 @@ local function addButton(pageName, text, callback, color)
     button.Font = Enum.Font.Gotham
     button.TextSize = 12
     button.Parent = PAGES[pageName]
+
     Instance.new("UICorner", button).CornerRadius = UDim.new(0, 6)
+
     button.Activated:Connect(callback)
     return button
 end
 
 local function addToggle(pageName, label, key)
     local button
+
     local function refresh()
         local on = S[key]
+
         button.Text = label .. "     " .. (on and "[ ON ]" or "[ OFF ]")
-        button.BackgroundColor3 = on and Color3.fromRGB(100, 26, 37) or Color3.fromRGB(37, 38, 45)
+        button.BackgroundColor3 = on
+            and Color3.fromRGB(100, 26, 37)
+            or Color3.fromRGB(37, 38, 45)
     end
+
     button = addButton(pageName, label, function()
         S[key] = not S[key]
         refresh()
     end)
+
     refresh()
     return button, refresh
 end
@@ -394,6 +470,7 @@ local function addStepper(pageName, label, key, step, minValue, maxValue)
     row.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
     row.BorderSizePixel = 0
     row.Parent = PAGES[pageName]
+
     Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
 
     local title = Instance.new("TextLabel")
@@ -417,51 +494,62 @@ local function addStepper(pageName, label, key, step, minValue, maxValue)
     value.TextSize = 12
     value.Parent = row
 
-    local minus = Instance.new("TextButton")
-    minus.Position = UDim2.new(1, -57, 0, 4)
-    minus.Size = UDim2.fromOffset(24, 27)
-    minus.Text = "−"
-    minus.Font = Enum.Font.GothamBold
-    minus.TextSize = 15
-    minus.TextColor3 = Color3.new(1, 1, 1)
-    minus.BackgroundColor3 = Color3.fromRGB(53, 38, 42)
-    minus.BorderSizePixel = 0
-    minus.Parent = row
-    Instance.new("UICorner", minus).CornerRadius = UDim.new(0, 5)
+    local function makeStepButton(symbol, position, delta, color)
+        local button = Instance.new("TextButton")
+        button.Position = UDim2.new(1, position, 0, 4)
+        button.Size = UDim2.fromOffset(24, 27)
+        button.Text = symbol
+        button.Font = Enum.Font.GothamBold
+        button.TextSize = 15
+        button.TextColor3 = Color3.new(1, 1, 1)
+        button.BackgroundColor3 = color
+        button.BorderSizePixel = 0
+        button.Parent = row
 
-    local plus = Instance.new("TextButton")
-    plus.Position = UDim2.new(1, -29, 0, 4)
-    plus.Size = UDim2.fromOffset(24, 27)
-    plus.Text = "+"
-    plus.Font = Enum.Font.GothamBold
-    plus.TextSize = 15
-    plus.TextColor3 = Color3.new(1, 1, 1)
-    plus.BackgroundColor3 = Color3.fromRGB(80, 31, 39)
-    plus.BorderSizePixel = 0
-    plus.Parent = row
-    Instance.new("UICorner", plus).CornerRadius = UDim.new(0, 5)
+        Instance.new("UICorner", button).CornerRadius = UDim.new(0, 5)
 
-    local function update(delta)
-        S[key] = math.clamp(S[key] + delta, minValue, maxValue)
-        value.Text = tostring(S[key])
+        button.Activated:Connect(function()
+            S[key] = math.clamp(S[key] + delta, minValue, maxValue)
+            value.Text = tostring(S[key])
+        end)
     end
-    minus.Activated:Connect(function() update(-step) end)
-    plus.Activated:Connect(function() update(step) end)
+
+    makeStepButton("−", -57, -step, Color3.fromRGB(53, 38, 42))
+    makeStepButton("+", -29, step, Color3.fromRGB(80, 31, 39))
 end
 
---// BUILD COMBAT PAGE
+local function addInfo(pageName, text, height)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -4, 0, height)
+    label.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
+    label.BorderSizePixel = 0
+    label.Text = text
+    label.TextColor3 = Color3.fromRGB(165, 165, 172)
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 11
+    label.TextWrapped = true
+    label.Parent = PAGES[pageName]
+
+    Instance.new("UICorner", label).CornerRadius = UDim.new(0, 6)
+    return label
+end
+
+--// COMBAT PAGE
 addSection("Combat", "Targeting")
 addToggle("Combat", "Aimbot / target lock", "Aimbot")
+
 local AimPartButton
 AimPartButton = addButton("Combat", "Aim part: HEAD", function()
-    S.AimPart = (S.AimPart == "Head") and "Torso" or "Head"
+    S.AimPart = S.AimPart == "Head" and "Torso" or "Head"
     AimPartButton.Text = "Aim part: " .. string.upper(S.AimPart)
 end)
+
 local AimKeyButton
 AimKeyButton = addButton("Combat", "Aim key: " .. getAimKeyName(), function()
     AIM_KEY_CAPTURE = true
     AimKeyButton.Text = "Press a key or mouse button..."
 end)
+
 addToggle("Combat", "Team check", "TeamCheck")
 addToggle("Combat", "Wall check", "WallCheck")
 addToggle("Combat", "FOV circle", "FOVCircle")
@@ -471,20 +559,15 @@ addStepper("Combat", "Smoothness (1 = hard lock)", "AimSmoothness", 1, 1, 20)
 addSection("Combat", "Explosive weapons")
 addToggle("Combat", "Explosive rapid fire (RPG + sniper)", "ExplosiveRapidFire")
 addStepper("Combat", "Activation interval", "RapidFireInterval", 0.02, 0.06, 0.5)
-local RapidInfo = Instance.new("TextLabel")
-RapidInfo.Size = UDim2.new(1, -4, 0, 50)
-RapidInfo.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
-RapidInfo.BorderSizePixel = 0
-RapidInfo.Text = "Repeats local Tool activation for recognized explosive weapons. Server-side ammo, reload and cooldown checks still control actual shots."
-RapidInfo.TextColor3 = Color3.fromRGB(165, 165, 172)
-RapidInfo.Font = Enum.Font.Gotham
-RapidInfo.TextSize = 11
-RapidInfo.TextWrapped = true
-RapidInfo.Parent = PAGES.Combat
-Instance.new("UICorner", RapidInfo).CornerRadius = UDim.new(0, 6)
 
---// BUILD VISUALS PAGE
-addSection("Visuals", "Players")
+addInfo(
+    "Combat",
+    "Repeats local Tool activation for recognized explosive weapons. Server-side ammo, reload and cooldown checks still control actual shots.",
+    50
+)
+
+--// VISUALS PAGE
+addSection("Visuals", "Optimized player ESP")
 addToggle("Visuals", "Player ESP master", "PlayerESP")
 addToggle("Visuals", "Red character highlight", "PlayerHighlight")
 addToggle("Visuals", "2D box ESP", "BoxESP")
@@ -495,24 +578,25 @@ addToggle("Visuals", "Distance", "DistanceESP")
 addToggle("Visuals", "Enemy equipped weapon", "EnemyWeaponInfo")
 addToggle("Visuals", "Observed HP loss*", "DamageIndicator")
 
---// BUILD WORLD PAGE
+addInfo(
+    "Visuals",
+    "ESP uses cached character parts, throttled screen projections and reusable drawing objects. R6 and R15 skeletons are supported.",
+    48
+)
+
+--// WORLD PAGE
 addSection("World", "Vehicles and bases")
 addToggle("World", "Vehicle ESP", "VehicleESP")
 addToggle("World", "Vehicle health (when replicated)", "VehicleHealth")
 addToggle("World", "Base ESP / flag color / name", "BaseESP")
-local WorldInfo = Instance.new("TextLabel")
-WorldInfo.Size = UDim2.new(1, -4, 0, 62)
-WorldInfo.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
-WorldInfo.BorderSizePixel = 0
-WorldInfo.Text = "Bases: Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf, Hotel, Juliet, Kilo, Lima, Omega, Romeo, Sierra, Tango, Victor, Yankee, Zulu. Labels use each base flag part color when found."
-WorldInfo.TextColor3 = Color3.fromRGB(165, 165, 172)
-WorldInfo.Font = Enum.Font.Gotham
-WorldInfo.TextSize = 11
-WorldInfo.TextWrapped = true
-WorldInfo.Parent = PAGES.World
-Instance.new("UICorner", WorldInfo).CornerRadius = UDim.new(0, 6)
 
---// BUILD MOVEMENT PAGE
+addInfo(
+    "World",
+    "Bases: Alpha, Bravo, Charlie, Delta, Echo, Foxtrot, Golf, Hotel, Juliet, Kilo, Lima, Omega, Romeo, Sierra, Tango, Victor, Yankee, Zulu. Labels use each base flag part color when found.",
+    62
+)
+
+--// MOVEMENT PAGE
 addSection("Movement", "Character movement")
 addToggle("Movement", "Fly", "Fly")
 addStepper("Movement", "Fly speed", "FlySpeed", 10, 20, 200)
@@ -520,42 +604,37 @@ addToggle("Movement", "NoClip", "NoClip")
 addToggle("Movement", "Custom WalkSpeed", "SpeedEnabled")
 addStepper("Movement", "WalkSpeed", "WalkSpeed", 4, 16, 100)
 addStepper("Movement", "Sprint multiplier", "SprintMultiplier", 0.05, 1, 2.5)
-local MoveInfo = Instance.new("TextLabel")
-MoveInfo.Size = UDim2.new(1, -4, 0, 48)
-MoveInfo.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
-MoveInfo.BorderSizePixel = 0
-MoveInfo.Text = "Fly: WASD + Space/Ctrl. Native LeftShift sprint is preserved when Speed Override is OFF; with it ON, Sprint Multiplier is applied."
-MoveInfo.TextColor3 = Color3.fromRGB(165, 165, 172)
-MoveInfo.Font = Enum.Font.Gotham
-MoveInfo.TextSize = 11
-MoveInfo.TextWrapped = true
-MoveInfo.Parent = PAGES.Movement
-Instance.new("UICorner", MoveInfo).CornerRadius = UDim.new(0, 6)
 
---// BUILD SETTINGS PAGE
+addInfo(
+    "Movement",
+    "Fly: WASD + Space/Ctrl. Native LeftShift sprint is preserved when Speed Override is OFF; with it ON, Sprint Multiplier is applied.",
+    48
+)
+
+--// SETTINGS PAGE
 addSection("Settings", "Interface")
+
 local MenuKeyButton
 MenuKeyButton = addButton("Settings", "Menu key: RightShift", function()
     MenuKeyButton.Text = "Press a key for menu..."
     MenuKeyButton:SetAttribute("Capturing", true)
 end)
+
 addButton("Settings", "Hide menu (RightShift)", function()
     WINDOW.Visible = false
 end)
+
 addButton("Settings", "UNLOAD BLOODY HUB", function()
-    if ENV.BloodyHubUnload then ENV.BloodyHubUnload() end
+    if ENV.BloodyHubUnload then
+        ENV.BloodyHubUnload()
+    end
 end, Color3.fromRGB(115, 25, 37))
-local Disclaimer = Instance.new("TextLabel")
-Disclaimer.Size = UDim2.new(1, -4, 0, 85)
-Disclaimer.BackgroundColor3 = Color3.fromRGB(29, 30, 36)
-Disclaimer.BorderSizePixel = 0
-Disclaimer.Text = "Rapid fire repeats local Tool activation only; server-side cooldown/ammo validation remains authoritative. *HP LOSS is observed health change, not verified attacker damage."
-Disclaimer.TextColor3 = Color3.fromRGB(165, 165, 172)
-Disclaimer.Font = Enum.Font.Gotham
-Disclaimer.TextSize = 11
-Disclaimer.TextWrapped = true
-Disclaimer.Parent = PAGES.Settings
-Instance.new("UICorner", Disclaimer).CornerRadius = UDim.new(0, 6)
+
+addInfo(
+    "Settings",
+    "Rapid fire repeats local Tool activation only; server-side cooldown/ammo validation remains authoritative. HP LOSS is observed health change, not verified attacker damage.",
+    85
+)
 
 switchTab("Combat")
 
@@ -563,6 +642,7 @@ switchTab("Combat")
 local DRAGGING = false
 local DRAG_START
 local START_POS
+
 track(HEADER.InputBegan, function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1 then
         DRAGGING = true
@@ -570,20 +650,33 @@ track(HEADER.InputBegan, function(input)
         START_POS = WINDOW.Position
     end
 end)
+
 track(UIS.InputChanged, function(input)
     if DRAGGING and input.UserInputType == Enum.UserInputType.MouseMovement then
-        local d = input.Position - DRAG_START
-        WINDOW.Position = UDim2.new(START_POS.X.Scale, START_POS.X.Offset + d.X, START_POS.Y.Scale, START_POS.Y.Offset + d.Y)
+        local delta = input.Position - DRAG_START
+
+        WINDOW.Position = UDim2.new(
+            START_POS.X.Scale,
+            START_POS.X.Offset + delta.X,
+            START_POS.Y.Scale,
+            START_POS.Y.Offset + delta.Y
+        )
     end
 end)
+
 track(UIS.InputEnded, function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then DRAGGING = false end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        DRAGGING = false
+    end
 end)
 
 --// INPUT / KEYBINDS
 track(UIS.InputBegan, function(input, processed)
     if AIM_KEY_CAPTURE then
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            return
+        end
+
         if input.UserInputType == Enum.UserInputType.MouseButton2 then
             AIM_KEY = "MouseButton2"
         elseif input.UserInputType == Enum.UserInputType.MouseButton3 then
@@ -593,9 +686,10 @@ track(UIS.InputBegan, function(input, processed)
         else
             return
         end
+
         AIM_KEY_CAPTURE = false
         AimKeyButton.Text = "Aim key: " .. getAimKeyName()
-        AIM_HELD = true
+        AIM_HELD = false
         AIM_LOCK = nil
         return
     end
@@ -627,7 +721,9 @@ track(UIS.InputEnded, function(input)
 end)
 
 CLOSE.Activated:Connect(function()
-    if ENV.BloodyHubUnload then ENV.BloodyHubUnload() end
+    if ENV.BloodyHubUnload then
+        ENV.BloodyHubUnload()
+    end
 end)
 
 --// SCREEN ESP HELPERS
@@ -640,48 +736,121 @@ local function makeScreenLine(parent, color, thickness)
     line.Visible = false
     line.ZIndex = 20
     line.Parent = parent
+
     return line
 end
 
 local function setLine(line, a, b, thickness)
     local delta = b - a
     local length = delta.Magnitude
-    if length < 1 then line.Visible = false return end
+
+    if length < 1 then
+        line.Visible = false
+        return
+    end
+
     line.Position = UDim2.fromOffset(a.X, a.Y)
     line.Size = UDim2.fromOffset(length, thickness or 2)
     line.Rotation = math.deg(math.atan2(delta.Y, delta.X))
     line.Visible = true
 end
 
+--// SKELETON DEFINITIONS
 local R6_BONES = {
-    {"Head", "Torso"}, {"Torso", "Left Arm"}, {"Torso", "Right Arm"},
-    {"Torso", "Left Leg"}, {"Torso", "Right Leg"}
-}
-local R15_BONES = {
-    {"Head", "UpperTorso"}, {"UpperTorso", "LowerTorso"},
-    {"UpperTorso", "LeftUpperArm"}, {"LeftUpperArm", "LeftLowerArm"}, {"LeftLowerArm", "LeftHand"},
-    {"UpperTorso", "RightUpperArm"}, {"RightUpperArm", "RightLowerArm"}, {"RightLowerArm", "RightHand"},
-    {"LowerTorso", "LeftUpperLeg"}, {"LeftUpperLeg", "LeftLowerLeg"}, {"LeftLowerLeg", "LeftFoot"},
-    {"LowerTorso", "RightUpperLeg"}, {"RightUpperLeg", "RightLowerLeg"}, {"RightLowerLeg", "RightFoot"}
+    {"Head", "Torso"},
+    {"Torso", "Left Arm"},
+    {"Torso", "Right Arm"},
+    {"Torso", "Left Leg"},
+    {"Torso", "Right Leg"}
 }
 
+local R15_BONES = {
+    {"Head", "UpperTorso"},
+    {"UpperTorso", "LowerTorso"},
+
+    {"UpperTorso", "LeftUpperArm"},
+    {"LeftUpperArm", "LeftLowerArm"},
+    {"LeftLowerArm", "LeftHand"},
+
+    {"UpperTorso", "RightUpperArm"},
+    {"RightUpperArm", "RightLowerArm"},
+    {"RightLowerArm", "RightHand"},
+
+    {"LowerTorso", "LeftUpperLeg"},
+    {"LeftUpperLeg", "LeftLowerLeg"},
+    {"LeftLowerLeg", "LeftFoot"},
+
+    {"LowerTorso", "RightUpperLeg"},
+    {"RightUpperLeg", "RightLowerLeg"},
+    {"RightLowerLeg", "RightFoot"}
+}
+
+--// PLAYER ESP CACHE
+local function refreshPlayerCache(d, character)
+    d.Character = character
+    d.Cache = {
+        Head = character:FindFirstChild("Head"),
+        Root = getRoot(character),
+        Humanoid = getHumanoid(character),
+        UpperTorso = character:FindFirstChild("UpperTorso"),
+        LowerTorso = character:FindFirstChild("LowerTorso")
+    }
+
+    local isR15 = d.Cache.UpperTorso ~= nil
+    local boneDefinitions = isR15 and R15_BONES or R6_BONES
+
+    d.BoneParts = {}
+
+    for index, pair in ipairs(boneDefinitions) do
+        d.BoneParts[index] = {
+            character:FindFirstChild(pair[1]),
+            character:FindFirstChild(pair[2])
+        }
+    end
+
+    d.BoneCount = #boneDefinitions
+    d.IsR15 = isR15
+end
+
 local function createPlayerVisual(player)
-    if PLAYER_DRAW[player] then return PLAYER_DRAW[player] end
+    if PLAYER_DRAW[player] then
+        return PLAYER_DRAW[player]
+    end
+
     local d = {
-        Box = {}, Skeleton = {},
+        Box = {},
+        Skeleton = {},
         Name = Instance.new("TextLabel"),
         Distance = Instance.new("TextLabel"),
         Weapon = Instance.new("TextLabel"),
         HealthBack = Instance.new("Frame"),
         HealthFill = Instance.new("Frame"),
+        DamageLabel = Instance.new("TextLabel"),
         Highlight = nil,
         Character = nil,
-        DamageLabel = Instance.new("TextLabel"),
+        Cache = {},
+        BoneParts = {},
+        BoneCount = 0
     }
-    for i = 1, 4 do d.Box[i] = makeScreenLine(GUI, Color3.fromRGB(235, 40, 50), 2) end
-    for i = 1, 14 do d.Skeleton[i] = makeScreenLine(GUI, Color3.fromRGB(245, 70, 80), 1.5) end
 
-    local function label(obj, color, size)
+    for i = 1, 4 do
+        d.Box[i] = makeScreenLine(
+            GUI,
+            Color3.fromRGB(235, 40, 50),
+            2
+        )
+    end
+
+    -- R15 requires 15 line objects. The old script created only 14.
+    for i = 1, 15 do
+        d.Skeleton[i] = makeScreenLine(
+            GUI,
+            Color3.fromRGB(245, 70, 80),
+            1.5
+        )
+    end
+
+    local function setupLabel(obj, color, size)
         obj.BackgroundTransparency = 1
         obj.TextColor3 = color
         obj.TextStrokeTransparency = 0
@@ -693,78 +862,125 @@ local function createPlayerVisual(player)
         obj.ZIndex = 22
         obj.Parent = GUI
     end
-    label(d.Name, Color3.new(1, 1, 1), 12)
-    label(d.Distance, Color3.fromRGB(255, 95, 95), 11)
-    label(d.Weapon, Color3.fromRGB(255, 205, 115), 11)
-    label(d.DamageLabel, Color3.fromRGB(255, 75, 75), 15)
+
+    setupLabel(d.Name, Color3.new(1, 1, 1), 12)
+    setupLabel(d.Distance, Color3.fromRGB(255, 95, 95), 11)
+    setupLabel(d.Weapon, Color3.fromRGB(255, 205, 115), 11)
+    setupLabel(d.DamageLabel, Color3.fromRGB(255, 75, 75), 15)
 
     d.HealthBack.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
     d.HealthBack.BorderSizePixel = 0
     d.HealthBack.Visible = false
     d.HealthBack.ZIndex = 21
     d.HealthBack.Parent = GUI
+
     d.HealthFill.BackgroundColor3 = Color3.fromRGB(55, 220, 90)
     d.HealthFill.BorderSizePixel = 0
     d.HealthFill.Visible = false
     d.HealthFill.ZIndex = 22
     d.HealthFill.Parent = GUI
+
     PLAYER_DRAW[player] = d
     return d
 end
 
 local function hidePlayerVisual(d)
-    for _, o in ipairs(d.Box) do o.Visible = false end
-    for _, o in ipairs(d.Skeleton) do o.Visible = false end
+    for _, obj in ipairs(d.Box) do
+        obj.Visible = false
+    end
+
+    for _, obj in ipairs(d.Skeleton) do
+        obj.Visible = false
+    end
+
     d.Name.Visible = false
     d.Distance.Visible = false
     d.Weapon.Visible = false
     d.DamageLabel.Visible = false
     d.HealthBack.Visible = false
     d.HealthFill.Visible = false
-    if d.Highlight then d.Highlight.Enabled = false end
+
+    if d.Highlight then
+        d.Highlight.Enabled = false
+    end
 end
 
 local function removePlayerVisual(player)
     local d = PLAYER_DRAW[player]
     if not d then return end
-    for _, o in ipairs(d.Box) do safeDestroy(o) end
-    for _, o in ipairs(d.Skeleton) do safeDestroy(o) end
-    for _, k in ipairs({"Name", "Distance", "Weapon", "HealthBack", "HealthFill", "DamageLabel", "Highlight"}) do safeDestroy(d[k]) end
+
+    for _, obj in ipairs(d.Box) do
+        safeDestroy(obj)
+    end
+
+    for _, obj in ipairs(d.Skeleton) do
+        safeDestroy(obj)
+    end
+
+    for _, key in ipairs({
+        "Name",
+        "Distance",
+        "Weapon",
+        "HealthBack",
+        "HealthFill",
+        "DamageLabel",
+        "Highlight"
+    }) do
+        safeDestroy(d[key])
+    end
+
     PLAYER_DRAW[player] = nil
     DAMAGE_STATE[player] = nil
-    if DAMAGE_CONNECTIONS and DAMAGE_CONNECTIONS[player] then
-        pcall(function() DAMAGE_CONNECTIONS[player]:Disconnect() end)
+
+    if DAMAGE_CONNECTIONS[player] then
+        pcall(function()
+            DAMAGE_CONNECTIONS[player]:Disconnect()
+        end)
+
         DAMAGE_CONNECTIONS[player] = nil
     end
 end
 
 local function updateHighlight(d, character)
     if not S.PlayerHighlight then
-        if d.Highlight then d.Highlight.Enabled = false end
+        if d.Highlight then
+            d.Highlight.Enabled = false
+        end
         return
     end
+
     if d.Character ~= character or not d.Highlight then
         safeDestroy(d.Highlight)
-        local h = Instance.new("Highlight")
-        h.Name = "BloodyHub_PlayerHighlight"
-        h.Adornee = character
-        h.FillColor = Color3.fromRGB(220, 20, 35)
-        h.OutlineColor = Color3.fromRGB(255, 75, 75)
-        h.FillTransparency = 0.58
-        h.OutlineTransparency = 0
-        h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-        h.Parent = character
-        d.Highlight = h
-        d.Character = character
+
+        local highlight = Instance.new("Highlight")
+        highlight.Name = "BloodyHub_PlayerHighlight"
+        highlight.Adornee = character
+        highlight.FillColor = Color3.fromRGB(220, 20, 35)
+        highlight.OutlineColor = Color3.fromRGB(255, 75, 75)
+        highlight.FillTransparency = 0.58
+        highlight.OutlineTransparency = 0
+        highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        highlight.Parent = character
+
+        d.Highlight = highlight
     end
+
     d.Highlight.Enabled = true
 end
 
-local function updateDamageTracker(player, humanoid, d)
+--// DAMAGE TRACKER
+local function updateDamageTracker(player, humanoid)
     local old = DAMAGE_STATE[player]
-    if old and old.Humanoid == humanoid then return end
+
+    if old and old.Humanoid == humanoid then
+        return
+    end
+
     if DAMAGE_CONNECTIONS[player] then
-        pcall(function() DAMAGE_CONNECTIONS[player]:Disconnect() end)
+        pcall(function()
+            DAMAGE_CONNECTIONS[player]:Disconnect()
+        end)
+
         DAMAGE_CONNECTIONS[player] = nil
     end
 
@@ -777,128 +993,230 @@ local function updateDamageTracker(player, humanoid, d)
         Until = 0
     }
 
-    local damageConnection = humanoid.HealthChanged:Connect(function(newHealth)
+    DAMAGE_CONNECTIONS[player] = humanoid.HealthChanged:Connect(function(newHealth)
         if not RUNNING then return end
+
         local state = DAMAGE_STATE[player]
-        if not state or state.Humanoid ~= humanoid then return end
+
+        if not state or state.Humanoid ~= humanoid then
+            return
+        end
 
         local loss = state.Health - newHealth
         local now = os.clock()
+
         if loss > 0.05 then
-            -- Aggregate rapid health replication updates into one observed HP loss.
             if now <= state.BurstUntil then
-                state.BurstTotal = state.BurstTotal + loss
+                state.BurstTotal += loss
             else
                 state.BurstTotal = loss
             end
+
             state.BurstUntil = now + 0.30
             state.Text = string.format("HP LOSS -%.1f", state.BurstTotal)
             state.Until = now + 1.25
+
         elseif loss < -0.05 then
             state.BurstTotal = 0
             state.BurstUntil = 0
         end
+
         state.Health = newHealth
     end)
-    DAMAGE_CONNECTIONS[player] = damageConnection
-    table.insert(CONNECTIONS, damageConnection)
 end
 
+--// OPTIMIZED PLAYER ESP UPDATE
 local function updatePlayerESP(player, camera, localRoot)
     if not S.PlayerESP then
         local existing = PLAYER_DRAW[player]
-        if existing then hidePlayerVisual(existing) end
+
+        if existing then
+            hidePlayerVisual(existing)
+        end
+
         return
     end
+
     local d = createPlayerVisual(player)
-    if isTeammate(player) then hidePlayerVisual(d) return end
+
+    if isTeammate(player) then
+        hidePlayerVisual(d)
+        return
+    end
 
     local character = getCharacter(player)
-    local hum = getHumanoid(character)
-    local root = getRoot(character)
-    if not character or not hum or hum.Health <= 0 or not root then hidePlayerVisual(d) return end
+
+    if not character then
+        hidePlayerVisual(d)
+        return
+    end
+
+    -- Refresh cached parts only when the character changes.
+    if d.Character ~= character then
+        refreshPlayerCache(d, character)
+    end
+
+    local cache = d.Cache
+    local hum = cache.Humanoid
+    local root = cache.Root
+
+    if not hum or not root or hum.Health <= 0 then
+        hidePlayerVisual(d)
+        return
+    end
 
     updateHighlight(d, character)
-    if hum then updateDamageTracker(player, hum, d) end
 
-    local ok, cf, size = pcall(function() return character:GetBoundingBox() end)
-    if not ok then hidePlayerVisual(d) return end
+    if S.DamageIndicator then
+        updateDamageTracker(player, hum)
+    end
 
-    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+    -- Bounding box is calculated once per throttled ESP update.
+    local ok, cf, size = pcall(function()
+        return character:GetBoundingBox()
+    end)
+
+    if not ok then
+        hidePlayerVisual(d)
+        return
+    end
+
+    local minX = math.huge
+    local minY = math.huge
+    local maxX = -math.huge
+    local maxY = -math.huge
     local validCorners = 0
+
     for x = -1, 1, 2 do
         for y = -1, 1, 2 do
             for z = -1, 1, 2 do
-                local worldPos = cf:PointToWorldSpace(Vector3.new(size.X*x/2, size.Y*y/2, size.Z*z/2))
-                local v = camera:WorldToViewportPoint(worldPos)
-                if v.Z > 0 then
-                    minX = math.min(minX, v.X); minY = math.min(minY, v.Y)
-                    maxX = math.max(maxX, v.X); maxY = math.max(maxY, v.Y)
+                local worldPos = cf:PointToWorldSpace(
+                    Vector3.new(
+                        size.X * x / 2,
+                        size.Y * y / 2,
+                        size.Z * z / 2
+                    )
+                )
+
+                local screen = camera:WorldToViewportPoint(worldPos)
+
+                if screen.Z > 0 then
+                    minX = math.min(minX, screen.X)
+                    minY = math.min(minY, screen.Y)
+                    maxX = math.max(maxX, screen.X)
+                    maxY = math.max(maxY, screen.Y)
                     validCorners += 1
                 end
             end
         end
     end
+
     if validCorners < 2 or maxX <= minX or maxY <= minY then
-        for _, line in ipairs(d.Box) do line.Visible = false end
-        for _, line in ipairs(d.Skeleton) do line.Visible = false end
-        d.Name.Visible = false; d.Distance.Visible = false; d.Weapon.Visible = false
-        d.HealthBack.Visible = false; d.HealthFill.Visible = false
+        for _, line in ipairs(d.Box) do
+            line.Visible = false
+        end
+
+        for _, line in ipairs(d.Skeleton) do
+            line.Visible = false
+        end
+
+        d.Name.Visible = false
+        d.Distance.Visible = false
+        d.Weapon.Visible = false
+        d.HealthBack.Visible = false
+        d.HealthFill.Visible = false
+        d.DamageLabel.Visible = false
+
         return
     end
 
+    -- BOX
     if S.BoxESP then
         local a = Vector2.new(minX, minY)
         local b = Vector2.new(maxX, minY)
         local c = Vector2.new(maxX, maxY)
         local e = Vector2.new(minX, maxY)
-        setLine(d.Box[1], a, b, 2); setLine(d.Box[2], b, c, 2)
-        setLine(d.Box[3], c, e, 2); setLine(d.Box[4], e, a, 2)
+
+        setLine(d.Box[1], a, b, 2)
+        setLine(d.Box[2], b, c, 2)
+        setLine(d.Box[3], c, e, 2)
+        setLine(d.Box[4], e, a, 2)
     else
-        for _, line in ipairs(d.Box) do line.Visible = false end
+        for _, line in ipairs(d.Box) do
+            line.Visible = false
+        end
     end
 
+    -- SKELETON: uses cached part references.
     if S.SkeletonESP then
-        local bones = character:FindFirstChild("UpperTorso") and R15_BONES or R6_BONES
-        for i, pair in ipairs(bones) do
-            local p1 = character:FindFirstChild(pair[1])
-            local p2 = character:FindFirstChild(pair[2])
-            if p1 and p2 and p1:IsA("BasePart") and p2:IsA("BasePart") then
-                local v1 = camera:WorldToViewportPoint(p1.Position)
-                local v2 = camera:WorldToViewportPoint(p2.Position)
-                if v1.Z > 0 and v2.Z > 0 then
-                    setLine(d.Skeleton[i], Vector2.new(v1.X, v1.Y), Vector2.new(v2.X, v2.Y), 1.5)
+        for index = 1, d.BoneCount do
+            local pair = d.BoneParts[index]
+            local part1 = pair and pair[1]
+            local part2 = pair and pair[2]
+            local line = d.Skeleton[index]
+
+            if part1 and part2
+                and part1.Parent
+                and part2.Parent
+                and part1:IsA("BasePart")
+                and part2:IsA("BasePart") then
+
+                local p1 = camera:WorldToViewportPoint(part1.Position)
+                local p2 = camera:WorldToViewportPoint(part2.Position)
+
+                if p1.Z > 0 and p2.Z > 0 then
+                    setLine(
+                        line,
+                        Vector2.new(p1.X, p1.Y),
+                        Vector2.new(p2.X, p2.Y),
+                        1.5
+                    )
                 else
-                    d.Skeleton[i].Visible = false
+                    line.Visible = false
                 end
             else
-                d.Skeleton[i].Visible = false
+                line.Visible = false
             end
         end
-        for i = #bones + 1, #d.Skeleton do d.Skeleton[i].Visible = false end
+
+        for index = d.BoneCount + 1, #d.Skeleton do
+            d.Skeleton[index].Visible = false
+        end
     else
-        for _, line in ipairs(d.Skeleton) do line.Visible = false end
+        for _, line in ipairs(d.Skeleton) do
+            line.Visible = false
+        end
     end
 
     local centerX = (minX + maxX) / 2
-    d.Name.Text = player.DisplayName ~= player.Name and (player.DisplayName .. " (" .. player.Name .. ")") or player.Name
+
+    -- NAME
+    d.Name.Text = player.DisplayName ~= player.Name
+        and (player.DisplayName .. " (" .. player.Name .. ")")
+        or player.Name
+
     d.Name.Position = UDim2.fromOffset(centerX - 115, minY - 18)
     d.Name.Size = UDim2.fromOffset(230, 16)
     d.Name.Visible = S.NameESP
 
-    local labelY = minY - 34
-    local tool = getEquippedTool(player)
-    if S.EnemyWeaponInfo and tool then
+    -- WEAPON
+    local tool = S.EnemyWeaponInfo and getEquippedTool(player)
+
+    if tool then
         d.Weapon.Text = "[" .. tool.Name .. "]"
-        d.Weapon.Position = UDim2.fromOffset(centerX - 115, labelY)
+        d.Weapon.Position = UDim2.fromOffset(centerX - 115, minY - 34)
         d.Weapon.Size = UDim2.fromOffset(230, 15)
         d.Weapon.Visible = true
     else
         d.Weapon.Visible = false
     end
 
+    -- DISTANCE
     if S.DistanceESP and localRoot then
-        d.Distance.Text = tostring(math.floor((root.Position - localRoot.Position).Magnitude)) .. " studs"
+        d.Distance.Text = tostring(
+            math.floor((root.Position - localRoot.Position).Magnitude)
+        ) .. " studs"
+
         d.Distance.Position = UDim2.fromOffset(centerX - 90, maxY + 2)
         d.Distance.Size = UDim2.fromOffset(180, 15)
         d.Distance.Visible = true
@@ -906,84 +1224,166 @@ local function updatePlayerESP(player, camera, localRoot)
         d.Distance.Visible = false
     end
 
+    -- HEALTH BAR
     if S.HealthESP then
-        local hp = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+        local hp = math.clamp(
+            hum.Health / math.max(hum.MaxHealth, 1),
+            0,
+            1
+        )
+
+        local barHeight = maxY - minY
+
         d.HealthBack.Position = UDim2.fromOffset(minX - 7, minY)
-        d.HealthBack.Size = UDim2.fromOffset(4, maxY - minY)
+        d.HealthBack.Size = UDim2.fromOffset(4, barHeight)
         d.HealthBack.Visible = true
-        d.HealthFill.Position = UDim2.fromOffset(minX - 7, maxY - (maxY - minY) * hp)
-        d.HealthFill.Size = UDim2.fromOffset(4, (maxY - minY) * hp)
-        d.HealthFill.BackgroundColor3 = Color3.fromRGB(math.floor(230 * (1-hp) + 35), math.floor(205 * hp + 35), 55)
+
+        d.HealthFill.Position = UDim2.fromOffset(
+            minX - 7,
+            maxY - barHeight * hp
+        )
+
+        d.HealthFill.Size = UDim2.fromOffset(4, barHeight * hp)
+
+        d.HealthFill.BackgroundColor3 = Color3.fromRGB(
+            math.floor(230 * (1 - hp) + 35),
+            math.floor(205 * hp + 35),
+            55
+        )
+
         d.HealthFill.Visible = true
     else
-        d.HealthBack.Visible = false; d.HealthFill.Visible = false
+        d.HealthBack.Visible = false
+        d.HealthFill.Visible = false
     end
 
+    -- OBSERVED DAMAGE INDICATOR
     local state = DAMAGE_STATE[player]
+
     if S.DamageIndicator and state and state.Until > os.clock() then
-        local head = character:FindFirstChild("Head") or root
-        local p = camera:WorldToViewportPoint(head.Position + Vector3.new(0, 2.2, 0))
-        if p.Z > 0 then
+        local head = cache.Head or root
+
+        local screen = camera:WorldToViewportPoint(
+            head.Position + Vector3.new(0, 2.2, 0)
+        )
+
+        if screen.Z > 0 then
             d.DamageLabel.Text = state.Text .. "*"
-            d.DamageLabel.Position = UDim2.fromOffset(p.X - 45, p.Y - 18)
+            d.DamageLabel.Position = UDim2.fromOffset(
+                screen.X - 45,
+                screen.Y - 18
+            )
             d.DamageLabel.Size = UDim2.fromOffset(90, 20)
             d.DamageLabel.Visible = true
-        else d.DamageLabel.Visible = false end
+        else
+            d.DamageLabel.Visible = false
+        end
     else
         d.DamageLabel.Visible = false
     end
 end
 
---// AIMBOT TARGETING
+--// AIMBOT
 local function hasLineOfSight(camera, character, part)
-    if not S.WallCheck then return true end
+    if not S.WallCheck then
+        return true
+    end
+
     local origin = camera.CFrame.Position
     local direction = part.Position - origin
+
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = {LP.Character, camera}
+    params.FilterDescendantsInstances = {
+        LP.Character,
+        camera
+    }
     params.IgnoreWater = true
+
     local result = Workspace:Raycast(origin, direction, params)
+
     return result == nil or result.Instance:IsDescendantOf(character)
 end
 
 local function getTargetPart(player)
-    if not player or player == LP or isTeammate(player) then return nil end
-    local char = getCharacter(player)
-    local hum = getHumanoid(char)
-    if not char or not hum or hum.Health <= 0 then return nil end
-    local part = getAimPart(char)
-    if not part or not part:IsA("BasePart") then return nil end
-    return part, char
+    if not player or player == LP or isTeammate(player) then
+        return nil
+    end
+
+    local character = getCharacter(player)
+    local humanoid = getHumanoid(character)
+
+    if not character or not humanoid or humanoid.Health <= 0 then
+        return nil
+    end
+
+    local part = getAimPart(character)
+
+    if not part or not part:IsA("BasePart") then
+        return nil
+    end
+
+    return part, character
 end
 
 local function findClosestTarget(camera, mousePos)
-    local bestPlayer, bestDistance = nil, S.AimFOV
+    local bestPlayer
+    local bestDistance = S.AimFOV
+
     for _, player in ipairs(Players:GetPlayers()) do
         if player ~= LP then
             local part, character = getTargetPart(player)
+
             if part and hasLineOfSight(camera, character, part) then
-                local v, onScreen = camera:WorldToViewportPoint(part.Position)
-                if onScreen and v.Z > 0 then
-                    local dist = (Vector2.new(v.X, v.Y) - mousePos).Magnitude
-                    if dist <= bestDistance then bestDistance = dist; bestPlayer = player end
+                local screen, onScreen = camera:WorldToViewportPoint(part.Position)
+
+                if onScreen and screen.Z > 0 then
+                    local distance = (
+                        Vector2.new(screen.X, screen.Y) - mousePos
+                    ).Magnitude
+
+                    if distance <= bestDistance then
+                        bestDistance = distance
+                        bestPlayer = player
+                    end
                 end
             end
         end
     end
+
     return bestPlayer
 end
 
 local function updateAimbot(camera, mousePos)
-    if not S.Aimbot or not AIM_HELD then AIM_LOCK = nil return end
-    if not AIM_LOCK then AIM_LOCK = findClosestTarget(camera, mousePos) end
-    if not AIM_LOCK then return end
-    local part, character = getTargetPart(AIM_LOCK)
-    if not part then AIM_LOCK = nil return end
-    if not hasLineOfSight(camera, character, part) then return end
+    if not S.Aimbot or not AIM_HELD then
+        AIM_LOCK = nil
+        return
+    end
 
-    local target = CFrame.lookAt(camera.CFrame.Position, part.Position)
+    if not AIM_LOCK then
+        AIM_LOCK = findClosestTarget(camera, mousePos)
+    end
+
+    if not AIM_LOCK then return end
+
+    local part, character = getTargetPart(AIM_LOCK)
+
+    if not part then
+        AIM_LOCK = nil
+        return
+    end
+
+    if not hasLineOfSight(camera, character, part) then
+        return
+    end
+
+    local target = CFrame.lookAt(
+        camera.CFrame.Position,
+        part.Position
+    )
+
     local smooth = math.max(1, S.AimSmoothness)
+
     if smooth <= 1 then
         camera.CFrame = target
     else
@@ -991,9 +1391,10 @@ local function updateAimbot(camera, mousePos)
     end
 end
 
---// WORLD ESP: VEHICLES / BASES (HEURISTICS)
+--// WORLD ESP
 local function makeBillboard(adornee, name, color, height)
     if not adornee then return nil end
+
     local billboard = Instance.new("BillboardGui")
     billboard.Name = name
     billboard.Adornee = adornee
@@ -1006,53 +1407,98 @@ local function makeBillboard(adornee, name, color, height)
     local text = Instance.new("TextLabel")
     text.Size = UDim2.fromScale(1, 1)
     text.BackgroundTransparency = 1
-    text.TextColor3 = color or Color3.new(1,1,1)
+    text.TextColor3 = color or Color3.new(1, 1, 1)
     text.TextStrokeTransparency = 0
-    text.TextStrokeColor3 = Color3.new(0,0,0)
+    text.TextStrokeColor3 = Color3.new(0, 0, 0)
     text.Font = Enum.Font.GothamBold
     text.TextSize = 12
     text.TextWrapped = true
     text.Parent = billboard
-    return {Billboard = billboard, Text = text, Adornee = adornee}
+
+    return {
+        Billboard = billboard,
+        Text = text,
+        Adornee = adornee
+    }
 end
 
 local function getVehicleModel(seat)
     local node = seat.Parent
-    local found = nil
+
     while node and node ~= Workspace do
-        if node:IsA("Model") then found = node; break end
+        if node:IsA("Model") then
+            return node
+        end
+
         node = node.Parent
     end
-    return found
+
+    return nil
 end
 
 local function classifyVehicle(model)
-    local n = lower(model.Name)
-    if containsAny(n, {"heli", "helicopter", "plane", "jet", "aircraft", "fighter", "bomber"}) then return "AIR" end
-    if containsAny(n, {"boat", "ship", "sub", "water", "raft"}) then return "WATER" end
-    if containsAny(n, {"tank", "car", "truck", "jeep", "apc", "humvee", "vehicle", "transport"}) then return "GROUND" end
+    local name = lower(model.Name)
+
+    if containsAny(name, {
+        "heli", "helicopter", "plane", "jet",
+        "aircraft", "fighter", "bomber"
+    }) then
+        return "AIR"
+    end
+
+    if containsAny(name, {
+        "boat", "ship", "sub", "water", "raft"
+    }) then
+        return "WATER"
+    end
+
+    if containsAny(name, {
+        "tank", "car", "truck", "jeep",
+        "apc", "humvee", "vehicle", "transport"
+    }) then
+        return "GROUND"
+    end
+
     return "VEHICLE"
 end
 
 local function getVehicleHealth(model)
-    -- Keep this lookup shallow: recursive scans of every vehicle can be expensive.
-    local attr = model:GetAttribute("Health") or model:GetAttribute("HP")
-    if type(attr) == "number" then return math.floor(attr) end
+    local attr = model:GetAttribute("Health")
+        or model:GetAttribute("HP")
+
+    if type(attr) == "number" then
+        return math.floor(attr)
+    end
+
     for _, obj in ipairs(model:GetChildren()) do
-        if (obj:IsA("NumberValue") or obj:IsA("IntValue")) and containsAny(obj.Name, {"health", "hp"}) then
+        if (obj:IsA("NumberValue") or obj:IsA("IntValue"))
+            and containsAny(obj.Name, {"health", "hp"}) then
             return math.floor(obj.Value)
         end
     end
+
     return nil
 end
 
 local function scanVehicles()
     local found = {}
+
     for _, obj in ipairs(Workspace:GetDescendants()) do
-        if obj:IsA("VehicleSeat") or (obj:IsA("Seat") and containsAny(obj.Name, {"driver", "pilot", "vehicle", "seat"})) then
+        if obj:IsA("VehicleSeat")
+            or (
+                obj:IsA("Seat")
+                and containsAny(obj.Name, {
+                    "driver", "pilot", "vehicle", "seat"
+                })
+            ) then
+
             local model = getVehicleModel(obj)
+
             if model and model:IsDescendantOf(Workspace) then
-                found[model] = {Model = model, Seat = obj}
+                found[model] = {
+                    Model = model,
+                    Seat = obj
+                }
             end
         end
     end
@@ -1067,24 +1513,45 @@ local function scanVehicles()
     for model, info in pairs(found) do
         if not VEHICLE_DRAW[model] then
             local anchor = model.PrimaryPart or info.Seat
-            local bb = makeBillboard(anchor, "BloodyVehicleESP", Color3.fromRGB(110, 220, 255), 5)
-            if bb then VEHICLE_DRAW[model] = bb end
-        end
-        local data = VEHICLE_DRAW[model]
-        if data then
-            local seat = info.Seat
-            local occupant = seat.Occupant
-            local driver = "Empty"
-            if occupant and occupant.Parent then
-                local p = Players:GetPlayerFromCharacter(occupant.Parent)
-                driver = p and p.Name or "Occupied"
+
+            local billboard = makeBillboard(
+                anchor,
+                "BloodyVehicleESP",
+                Color3.fromRGB(110, 220, 255),
+                5
+            )
+
+            if billboard then
+                VEHICLE_DRAW[model] = billboard
             end
+        end
+
+        local data = VEHICLE_DRAW[model]
+
+        if data then
+            local occupant = info.Seat.Occupant
+            local driver = "Empty"
+
+            if occupant and occupant.Parent then
+                local player = Players:GetPlayerFromCharacter(occupant.Parent)
+                driver = player and player.Name or "Occupied"
+            end
+
             local extra = ""
+
             if S.VehicleHealth then
                 local hp = getVehicleHealth(model)
-                if hp then extra = " | HP " .. hp end
+
+                if hp then
+                    extra = " | HP " .. hp
+                end
             end
-            data.Text.Text = "[" .. classifyVehicle(model) .. "] " .. model.Name .. "\nDriver: " .. driver .. extra
+
+            data.Text.Text = "[" .. classifyVehicle(model) .. "] "
+                .. model.Name
+                .. "\nDriver: " .. driver
+                .. extra
+
             data.Billboard.Enabled = S.VehicleESP
             data.Text.Visible = S.VehicleESP
         end
@@ -1099,48 +1566,76 @@ local BASE_NAMES = {
 
 local function findTycoonsFolder()
     local tycoonRoot = Workspace:FindFirstChild("Tycoon")
+
     if tycoonRoot then
         local tycoons = tycoonRoot:FindFirstChild("Tycoons")
-        if tycoons then return tycoons end
+
+        if tycoons then
+            return tycoons
+        end
     end
 
-    -- Some copied places rename the root but preserve the Tycoons folder.
     for _, child in ipairs(Workspace:GetChildren()) do
         if child:IsA("Folder") or child:IsA("Model") then
             local tycoons = child:FindFirstChild("Tycoons")
-            if tycoons then return tycoons end
+
+            if tycoons then
+                return tycoons
+            end
         end
     end
+
     return nil
 end
 
 local function findFlagPart(model)
-    local preferred = {"Flag", "FlagPart", "TeamFlag", "FlagPole", "Banner"}
+    local preferred = {
+        "Flag", "FlagPart", "TeamFlag", "FlagPole", "Banner"
+    }
+
     for _, wanted in ipairs(preferred) do
         local exact = model:FindFirstChild(wanted, true)
-        if exact and exact:IsA("BasePart") then return exact end
+
+        if exact and exact:IsA("BasePart") then
+            return exact
+        end
     end
+
     for _, obj in ipairs(model:GetDescendants()) do
-        if obj:IsA("BasePart") and containsAny(obj.Name, {"flag", "banner"}) then
+        if obj:IsA("BasePart")
+            and containsAny(obj.Name, {"flag", "banner"}) then
             return obj
         end
     end
+
     return nil
 end
 
 local function getBaseFlagColor(model, flag)
-    if flag then return flag.Color end
+    if flag then
+        return flag.Color
+    end
 
     for _, key in ipairs({"FlagColor", "TeamColor", "Color"}) do
         local value = model:GetAttribute(key)
-        if typeof(value) == "Color3" then return value end
-        if typeof(value) == "BrickColor" then return value.Color end
+
+        if typeof(value) == "Color3" then
+            return value
+        elseif typeof(value) == "BrickColor" then
+            return value.Color
+        end
     end
 
     for _, obj in ipairs(model:GetDescendants()) do
         if (obj:IsA("Color3Value") or obj:IsA("BrickColorValue"))
-            and containsAny(obj.Name, {"flagcolor", "teamcolor", "color"}) then
-            if obj:IsA("Color3Value") then return obj.Value end
+            and containsAny(obj.Name, {
+                "flagcolor", "teamcolor", "color"
+            }) then
+
+            if obj:IsA("Color3Value") then
+                return obj.Value
+            end
+
             return obj.Value.Color
         end
     end
@@ -1150,13 +1645,19 @@ end
 
 local function getBaseAnchor(model, flag)
     if flag then return flag end
+
     local essentials = model:FindFirstChild("Essentials")
+
     if essentials then
         local spawn = essentials:FindFirstChild("Spawn")
-        if spawn and spawn:IsA("BasePart") then return spawn end
+
+        if spawn and spawn:IsA("BasePart") then
+            return spawn
+        end
     end
-    if model.PrimaryPart then return model.PrimaryPart end
-    return model:FindFirstChildWhichIsA("BasePart", true)
+
+    return model.PrimaryPart
+        or model:FindFirstChildWhichIsA("BasePart", true)
 end
 
 local function scanBases()
@@ -1166,9 +1667,11 @@ local function scanBases()
     if tycoons then
         for _, baseName in ipairs(BASE_NAMES) do
             local model = tycoons:FindFirstChild(baseName)
+
             if model and model:IsA("Model") then
                 local flag = findFlagPart(model)
                 local anchor = getBaseAnchor(model, flag)
+
                 if anchor then
                     found[model] = {
                         Name = baseName,
@@ -1180,14 +1683,17 @@ local function scanBases()
             end
         end
     else
-        -- Safe fallback: inspect only direct Workspace children. A full Workspace:GetDescendants()
-        -- sweep plus recursive flag searches was one of the heaviest possible paths on large maps.
         local known = {}
-        for _, name in ipairs(BASE_NAMES) do known[name] = true end
+
+        for _, name in ipairs(BASE_NAMES) do
+            known[name] = true
+        end
+
         for _, obj in ipairs(Workspace:GetChildren()) do
             if obj:IsA("Model") and known[obj.Name] then
                 local flag = findFlagPart(obj)
                 local anchor = getBaseAnchor(obj, flag)
+
                 if anchor then
                     found[obj] = {
                         Name = obj.Name,
@@ -1209,17 +1715,21 @@ local function scanBases()
 
     for model, info in pairs(found) do
         local data = BASE_DRAW[model]
+
         if not data or data.Adornee ~= info.Anchor then
-            if data then safeDestroy(data.Billboard) end
-            local billboard = makeBillboard(
+            if data then
+                safeDestroy(data.Billboard)
+            end
+
+            data = makeBillboard(
                 info.Anchor,
                 "BloodyBaseESP",
                 info.Color,
                 7
             )
-            if billboard then
-                BASE_DRAW[model] = billboard
-                data = billboard
+
+            if data then
+                BASE_DRAW[model] = data
             end
         end
 
@@ -1227,13 +1737,21 @@ local function scanBases()
             local owner = model:GetAttribute("OwnerName")
                 or model:GetAttribute("Owner")
                 or ""
-            if typeof(owner) == "Instance" then owner = owner.Name end
+
+            if typeof(owner) == "Instance" then
+                owner = owner.Name
+            end
 
             data.Text.TextColor3 = info.Color
-            data.Text.Text = string.upper(info.Name) .. " BASE\nFLAG " .. colorHex(info.Color)
-            if tostring(owner) ~= "" and tostring(owner) ~= "Unknown" then
-                data.Text.Text = data.Text.Text .. " | " .. tostring(owner)
+            data.Text.Text = string.upper(info.Name)
+                .. " BASE\nFLAG "
+                .. colorHex(info.Color)
+
+            if tostring(owner) ~= ""
+                and tostring(owner) ~= "Unknown" then
+                data.Text.Text ..= " | " .. tostring(owner)
             end
+
             data.Billboard.Enabled = S.BaseESP
             data.Text.Visible = S.BaseESP
         end
@@ -1242,144 +1760,230 @@ end
 
 --// MOVEMENT
 local function getLocalCharacterParts()
-    local char = LP.Character
-    if not char then return nil end
-    local hum = getHumanoid(char)
-    local root = getRoot(char)
-    return char, hum, root
+    local character = LP.Character
+
+    if not character then
+        return nil
+    end
+
+    return character,
+        getHumanoid(character),
+        getRoot(character)
 end
 
 local function stopFly()
-    local char, hum, root = getLocalCharacterParts()
-    safeDestroy(FLY_BODY_VELOCITY); FLY_BODY_VELOCITY = nil
-    safeDestroy(FLY_BODY_GYRO); FLY_BODY_GYRO = nil
-    if hum then
-        if FLY_OLD_AUTOROTATE ~= nil then hum.AutoRotate = FLY_OLD_AUTOROTATE end
-        if hum.Health > 0 then hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+    local _, humanoid = getLocalCharacterParts()
+
+    safeDestroy(FLY_BODY_VELOCITY)
+    safeDestroy(FLY_BODY_GYRO)
+
+    FLY_BODY_VELOCITY = nil
+    FLY_BODY_GYRO = nil
+
+    if humanoid then
+        if FLY_OLD_AUTOROTATE ~= nil then
+            humanoid.AutoRotate = FLY_OLD_AUTOROTATE
+        end
+
+        if humanoid.Health > 0 then
+            humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+        end
     end
+
     FLY_HUMANOID = nil
     FLY_OLD_AUTOROTATE = nil
 end
 
 local function startFly()
     stopFly()
-    local char, hum, root = getLocalCharacterParts()
-    if not char or not hum or not root then return end
-    FLY_HUMANOID = hum
-    FLY_OLD_AUTOROTATE = hum.AutoRotate
-    hum.AutoRotate = false
 
-    local bv = Instance.new("BodyVelocity")
-    bv.Name = "BloodyHub_FlyVelocity"
-    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
-    bv.P = 1e5
-    bv.Velocity = Vector3.zero
-    bv.Parent = root
-    FLY_BODY_VELOCITY = bv
+    local character, humanoid, root = getLocalCharacterParts()
 
-    local bg = Instance.new("BodyGyro")
-    bg.Name = "BloodyHub_FlyGyro"
-    bg.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
-    bg.P = 1e5
-    bg.CFrame = Workspace.CurrentCamera.CFrame
-    bg.Parent = root
-    FLY_BODY_GYRO = bg
+    if not character or not humanoid or not root then
+        return
+    end
+
+    FLY_HUMANOID = humanoid
+    FLY_OLD_AUTOROTATE = humanoid.AutoRotate
+    humanoid.AutoRotate = false
+
+    local velocity = Instance.new("BodyVelocity")
+    velocity.Name = "BloodyHub_FlyVelocity"
+    velocity.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    velocity.P = 1e5
+    velocity.Velocity = Vector3.zero
+    velocity.Parent = root
+
+    FLY_BODY_VELOCITY = velocity
+
+    local gyro = Instance.new("BodyGyro")
+    gyro.Name = "BloodyHub_FlyGyro"
+    gyro.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+    gyro.P = 1e5
+    gyro.CFrame = Workspace.CurrentCamera.CFrame
+    gyro.Parent = root
+
+    FLY_BODY_GYRO = gyro
 end
 
 local function updateFly(camera)
     if not S.Fly then
-        if FLY_BODY_VELOCITY or FLY_BODY_GYRO then stopFly() end
+        if FLY_BODY_VELOCITY or FLY_BODY_GYRO then
+            stopFly()
+        end
+
         return
     end
-    if not FLY_BODY_VELOCITY or not FLY_BODY_GYRO or not FLY_BODY_VELOCITY.Parent then startFly() end
-    local bv, bg = FLY_BODY_VELOCITY, FLY_BODY_GYRO
-    if not bv or not bg then return end
+
+    if not FLY_BODY_VELOCITY
+        or not FLY_BODY_GYRO
+        or not FLY_BODY_VELOCITY.Parent then
+        startFly()
+    end
+
+    local velocity = FLY_BODY_VELOCITY
+    local gyro = FLY_BODY_GYRO
+
+    if not velocity or not gyro then
+        return
+    end
 
     local direction = Vector3.zero
     local cf = camera.CFrame
-    if UIS:IsKeyDown(Enum.KeyCode.W) then direction += cf.LookVector end
-    if UIS:IsKeyDown(Enum.KeyCode.S) then direction -= cf.LookVector end
-    if UIS:IsKeyDown(Enum.KeyCode.D) then direction += cf.RightVector end
-    if UIS:IsKeyDown(Enum.KeyCode.A) then direction -= cf.RightVector end
-    if UIS:IsKeyDown(FLY_KEY_UP) then direction += Vector3.new(0, 1, 0) end
-    if UIS:IsKeyDown(FLY_KEY_DOWN) then direction -= Vector3.new(0, 1, 0) end
 
-    if direction.Magnitude > 0 then direction = direction.Unit * S.FlySpeed end
-    bv.Velocity = direction
-    bg.CFrame = cf
+    if UIS:IsKeyDown(Enum.KeyCode.W) then
+        direction += cf.LookVector
+    end
+
+    if UIS:IsKeyDown(Enum.KeyCode.S) then
+        direction -= cf.LookVector
+    end
+
+    if UIS:IsKeyDown(Enum.KeyCode.D) then
+        direction += cf.RightVector
+    end
+
+    if UIS:IsKeyDown(Enum.KeyCode.A) then
+        direction -= cf.RightVector
+    end
+
+    if UIS:IsKeyDown(FLY_KEY_UP) then
+        direction += Vector3.new(0, 1, 0)
+    end
+
+    if UIS:IsKeyDown(FLY_KEY_DOWN) then
+        direction -= Vector3.new(0, 1, 0)
+    end
+
+    if direction.Magnitude > 0 then
+        direction = direction.Unit * S.FlySpeed
+    end
+
+    velocity.Velocity = direction
+    gyro.CFrame = cf
 end
 
 local function updateNoClip()
-    local char = LP.Character
-    if not char then return end
+    local character = LP.Character
+
+    if not character then
+        return
+    end
+
     if S.NoClip then
-        for _, obj in ipairs(char:GetDescendants()) do
+        for _, obj in ipairs(character:GetDescendants()) do
             if obj:IsA("BasePart") then
-                if NOCLIP_OLD[obj] == nil then NOCLIP_OLD[obj] = obj.CanCollide end
+                if NOCLIP_OLD[obj] == nil then
+                    NOCLIP_OLD[obj] = obj.CanCollide
+                end
+
                 obj.CanCollide = false
             end
         end
     else
         for part, old in pairs(NOCLIP_OLD) do
-            if part and part.Parent then pcall(function() part.CanCollide = old end) end
+            if part and part.Parent then
+                pcall(function()
+                    part.CanCollide = old
+                end)
+            end
+
             NOCLIP_OLD[part] = nil
         end
     end
 end
 
 local function updateWalkSpeed()
-    local _, hum = getLocalCharacterParts()
-    if not hum then return end
+    local _, humanoid = getLocalCharacterParts()
 
-    -- Crucial: when custom speed is OFF, do not write WalkSpeed at all.
-    -- War Tycoon's own LeftShift sprint controller must remain in control.
-    if not S.SpeedEnabled then return end
-
-    local targetSpeed = S.WalkSpeed
-    if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then
-        targetSpeed = targetSpeed * S.SprintMultiplier
+    if not humanoid then
+        return
     end
 
-    if math.abs(hum.WalkSpeed - targetSpeed) > 0.1 then
-        hum.WalkSpeed = targetSpeed
+    if not S.SpeedEnabled then
+        return
+    end
+
+    local targetSpeed = S.WalkSpeed
+
+    if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then
+        targetSpeed *= S.SprintMultiplier
+    end
+
+    if math.abs(humanoid.WalkSpeed - targetSpeed) > 0.1 then
+        humanoid.WalkSpeed = targetSpeed
     end
 end
 
---// CLIENT-SIDE EXPLOSIVE-WEAPON ACTIVATION EXPERIMENT
+--// EXPLOSIVE WEAPON ACTIVATION
 local function isExplosiveWeapon(tool)
-    if not tool then return false end
+    if not tool then
+        return false
+    end
 
     local name = lower(tool.Name)
     local weaponType = lower(tool:GetAttribute("WeaponType") or "")
     local explosiveAttribute = tool:GetAttribute("Explosive")
+
     local combined = name .. " " .. weaponType
 
-    if explosiveAttribute == true then return true end
-    if containsAny(combined, {
-        "rpg", "rocket", "launcher", "bazooka",
-        "explosive sniper", "explosive", "anti materiel", "anti-materiel",
-        "m107", "barrett"
-    }) then
+    if explosiveAttribute == true then
         return true
     end
 
-    return false
+    return containsAny(combined, {
+        "rpg",
+        "rocket",
+        "launcher",
+        "bazooka",
+        "explosive sniper",
+        "explosive",
+        "anti materiel",
+        "anti-materiel",
+        "m107",
+        "barrett"
+    })
 end
 
 local function updateWeaponActivation()
-    if not S.ExplosiveRapidFire then return end
+    if not S.ExplosiveRapidFire then
+        return
+    end
 
-    local char = LP.Character
-    local tool = char and char:FindFirstChildOfClass("Tool")
-    if not tool or not isExplosiveWeapon(tool) then return end
+    local character = LP.Character
+    local tool = character and character:FindFirstChildOfClass("Tool")
+
+    if not tool or not isExplosiveWeapon(tool) then
+        return
+    end
 
     if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
         local now = os.clock()
+
         if now - LAST_RAPID_FIRE >= S.RapidFireInterval then
             LAST_RAPID_FIRE = now
+
             pcall(function()
-                -- Re-enable locally and repeat Tool activation. This does not
-                -- change server-side ammo, bolt-action, reload or cooldown state.
                 tool.Enabled = true
                 tool:Activate()
             end)
@@ -1387,147 +1991,233 @@ local function updateWeaponActivation()
     end
 end
 
---// PLAYER CONNECTION CLEANUP
+--// PLAYER CLEANUP
 track(Players.PlayerRemoving, function(player)
     removePlayerVisual(player)
-    if DAMAGE_CONNECTIONS and DAMAGE_CONNECTIONS[player] then
-        pcall(function() DAMAGE_CONNECTIONS[player]:Disconnect() end)
-        DAMAGE_CONNECTIONS[player] = nil
+
+    if AIM_LOCK == player then
+        AIM_LOCK = nil
     end
-    if AIM_LOCK == player then AIM_LOCK = nil end
 end)
+
+--// FOV CIRCLE
+local function createFOVRing()
+    local ring = Instance.new("Frame")
+    ring.Name = "BloodyHubFOVRing"
+    ring.AnchorPoint = Vector2.new(0.5, 0.5)
+    ring.BackgroundTransparency = 1
+    ring.BorderSizePixel = 0
+    ring.ZIndex = 30
+    ring.Parent = GUI
+
+    Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(230, 40, 52)
+    stroke.Thickness = 1.5
+    stroke.Parent = ring
+
+    return ring
+end
+
+local FOV_RING = createFOVRing()
 
 --// MAIN RENDER LOOP
 local RENDER_NAME = "BloodyHub_MainLoop"
-pcall(function() RunService:UnbindFromRenderStep(RENDER_NAME) end)
-RunService:BindToRenderStep(RENDER_NAME, Enum.RenderPriority.Camera.Value + 1, function(dt)
-    if not RUNNING then return end
-    local camera = Workspace.CurrentCamera
-    if not camera then return end
 
-    local mousePos = getMouseViewportPosition()
-    local char, hum, root = getLocalCharacterParts()
+pcall(function()
+    RunService:UnbindFromRenderStep(RENDER_NAME)
+end)
 
-    -- Player visuals are intentionally throttled; rebuilding skeleton/box labels at 60+ FPS
-    -- can overwhelm executor UI bridges on large servers.
-    PLAYER_VISUAL_CLOCK += math.min(dt or 0, 0.25)
-    if PLAYER_VISUAL_CLOCK >= PLAYER_VISUAL_INTERVAL then
-        PLAYER_VISUAL_CLOCK = 0
-        for _, player in ipairs(Players:GetPlayers()) do
-            if player ~= LP then
-                local ok, err = pcall(updatePlayerESP, player, camera, root)
-                if not ok and not RENDER_ERROR_REPORTED then
-                    RENDER_ERROR_REPORTED = true
-                    warn("[BLOODY HUB] Player ESP update error: " .. tostring(err))
+RunService:BindToRenderStep(
+    RENDER_NAME,
+    Enum.RenderPriority.Camera.Value + 1,
+    function(dt)
+        if not RUNNING then
+            return
+        end
+
+        local camera = Workspace.CurrentCamera
+
+        if not camera then
+            return
+        end
+
+        local mousePos = getMouseViewportPosition()
+        local _, _, localRoot = getLocalCharacterParts()
+
+        -- PLAYER ESP
+        PLAYER_VISUAL_CLOCK += math.min(dt or 0, 0.25)
+
+        if PLAYER_VISUAL_CLOCK >= PLAYER_VISUAL_INTERVAL then
+            PLAYER_VISUAL_CLOCK = 0
+
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= LP then
+                    local ok, err = pcall(
+                        updatePlayerESP,
+                        player,
+                        camera,
+                        localRoot
+                    )
+
+                    if not ok and not RENDER_ERROR_REPORTED then
+                        RENDER_ERROR_REPORTED = true
+                        warn("[BLOODY HUB] Player ESP error: " .. tostring(err))
+                    end
                 end
             end
         end
-    end
 
-    -- FOV ring follows the cursor used for target selection.
-    if not _G.BloodyHubFOVRing then
-        local ring = Instance.new("Frame")
-        ring.Name = "BloodyHubFOVRing"
-        ring.AnchorPoint = Vector2.new(0.5, 0.5)
-        ring.BackgroundTransparency = 1
-        ring.BorderSizePixel = 0
-        ring.ZIndex = 30
-        ring.Parent = GUI
-        Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
-        local stroke = Instance.new("UIStroke")
-        stroke.Color = Color3.fromRGB(230, 40, 52)
-        stroke.Thickness = 1.5
-        stroke.Parent = ring
-        _G.BloodyHubFOVRing = ring
-    end
-    local ring = _G.BloodyHubFOVRing
-    if ring then
-        ring.Position = UDim2.fromOffset(mousePos.X, mousePos.Y)
-        ring.Size = UDim2.fromOffset(S.AimFOV * 2, S.AimFOV * 2)
-        ring.Visible = S.FOVCircle and S.Aimbot
-    end
+        -- FOV RING
+        FOV_RING.Position = UDim2.fromOffset(mousePos.X, mousePos.Y)
+        FOV_RING.Size = UDim2.fromOffset(S.AimFOV * 2, S.AimFOV * 2)
+        FOV_RING.Visible = S.FOVCircle and S.Aimbot
 
-    -- Targeting: locked player remains selected while key is held.
-    local okAim, errAim = pcall(updateAimbot, camera, mousePos)
-    if not okAim and not RENDER_ERROR_REPORTED then
-        RENDER_ERROR_REPORTED = true
-        warn("[BLOODY HUB] Aim update error: " .. tostring(errAim))
-    end
+        -- AIMBOT
+        local okAim, errAim = pcall(updateAimbot, camera, mousePos)
 
-    -- Movement: flight direction remains frame-based; expensive character scans are throttled.
-    updateFly(camera)
-    MOVEMENT_CLOCK += math.min(dt or 0, 0.25)
-    if MOVEMENT_CLOCK >= MOVEMENT_INTERVAL then
-        MOVEMENT_CLOCK = 0
-        local okNoClip, errNoClip = pcall(updateNoClip)
-        local okSpeed, errSpeed = pcall(updateWalkSpeed)
-        if (not okNoClip or not okSpeed) and not RENDER_ERROR_REPORTED then
+        if not okAim and not RENDER_ERROR_REPORTED then
             RENDER_ERROR_REPORTED = true
-            warn("[BLOODY HUB] Movement update error: " .. tostring(errNoClip or errSpeed))
+            warn("[BLOODY HUB] Aim update error: " .. tostring(errAim))
         end
-    end
 
-    -- Weapon activation experiment
-    updateWeaponActivation()
+        -- FLY
+        pcall(updateFly, camera)
 
-    -- Keep world labels synchronized with their toggles.
-    for _, data in pairs(VEHICLE_DRAW) do
-        if data.Billboard then data.Billboard.Enabled = S.VehicleESP end
-    end
-    for _, data in pairs(BASE_DRAW) do
-        if data.Billboard then data.Billboard.Enabled = S.BaseESP end
-    end
+        -- THROTTLED MOVEMENT UPDATES
+        MOVEMENT_CLOCK += math.min(dt or 0, 0.25)
 
-    -- World scans run only when enabled and stay outside the render callback.
-    if S.VehicleESP or S.VehicleHealth or S.BaseESP then
-        WORLD_SCAN_CLOCK += dt
-        if WORLD_SCAN_CLOCK >= WORLD_SCAN_INTERVAL then
-            WORLD_SCAN_CLOCK = 0
-            if not _G.BloodyHubWorldScanBusy then
-                _G.BloodyHubWorldScanBusy = true
-                local scanVehiclesNow = S.VehicleESP or S.VehicleHealth
-                local scanBasesNow = S.BaseESP
-                task.spawn(function()
-                    if scanVehiclesNow and RUNNING then
-                        pcall(scanVehicles)
-                    end
-                    if scanBasesNow and RUNNING then
-                        task.wait(1.5)
-                        pcall(scanBases)
-                    end
-                    _G.BloodyHubWorldScanBusy = nil
-                end)
+        if MOVEMENT_CLOCK >= MOVEMENT_INTERVAL then
+            MOVEMENT_CLOCK = 0
+
+            local okNoClip, errNoClip = pcall(updateNoClip)
+            local okSpeed, errSpeed = pcall(updateWalkSpeed)
+
+            if (not okNoClip or not okSpeed)
+                and not RENDER_ERROR_REPORTED then
+
+                RENDER_ERROR_REPORTED = true
+
+                warn(
+                    "[BLOODY HUB] Movement error: "
+                    .. tostring(errNoClip or errSpeed)
+                )
             end
         end
-    else
-        WORLD_SCAN_CLOCK = 0
+
+        -- RAPID ACTIVATION
+        pcall(updateWeaponActivation)
+
+        -- KEEP WORLD LABELS SYNCHRONIZED
+        for _, data in pairs(VEHICLE_DRAW) do
+            if data.Billboard then
+                data.Billboard.Enabled = S.VehicleESP
+            end
+        end
+
+        for _, data in pairs(BASE_DRAW) do
+            if data.Billboard then
+                data.Billboard.Enabled = S.BaseESP
+            end
+        end
+
+        -- WORLD SCANS RUN OUTSIDE THE RENDER CALLBACK
+        if S.VehicleESP or S.VehicleHealth or S.BaseESP then
+            WORLD_SCAN_CLOCK += dt or 0
+
+            if WORLD_SCAN_CLOCK >= WORLD_SCAN_INTERVAL then
+                WORLD_SCAN_CLOCK = 0
+
+                if not ENV.BloodyHubWorldScanBusy then
+                    ENV.BloodyHubWorldScanBusy = true
+
+                    local scanVehiclesNow = S.VehicleESP or S.VehicleHealth
+                    local scanBasesNow = S.BaseESP
+
+                    task.spawn(function()
+                        if scanVehiclesNow and RUNNING then
+                            pcall(scanVehicles)
+                        end
+
+                        if scanBasesNow and RUNNING then
+                            task.wait(1.5)
+                            pcall(scanBases)
+                        end
+
+                        ENV.BloodyHubWorldScanBusy = nil
+                    end)
+                end
+            end
+        else
+            WORLD_SCAN_CLOCK = 0
+        end
     end
-end)
+)
 
 --// UNLOAD
 local function unload()
-    if not RUNNING then return end
+    if not RUNNING then
+        return
+    end
+
     RUNNING = false
     AIM_HELD = false
     AIM_LOCK = nil
 
-    pcall(function() RunService:UnbindFromRenderStep(RENDER_NAME) end)
+    pcall(function()
+        RunService:UnbindFromRenderStep(RENDER_NAME)
+    end)
+
     stopFly()
 
+    -- Restore NoClip values.
     for part, old in pairs(NOCLIP_OLD) do
-        if part and part.Parent then pcall(function() part.CanCollide = old end) end
+        if part and part.Parent then
+            pcall(function()
+                part.CanCollide = old
+            end)
+        end
     end
+
     NOCLIP_OLD = {}
 
-    for _, c in ipairs(CONNECTIONS) do pcall(function() c:Disconnect() end) end
-    for player in pairs(PLAYER_DRAW) do removePlayerVisual(player) end
-    for _, data in pairs(VEHICLE_DRAW) do safeDestroy(data.Billboard) end
-    for _, data in pairs(BASE_DRAW) do safeDestroy(data.Billboard) end
+    -- Disconnect tracked connections.
+    for _, connection in ipairs(CONNECTIONS) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+
+    -- Remove player ESP and damage listeners.
+    for player in pairs(PLAYER_DRAW) do
+        removePlayerVisual(player)
+    end
+
+    for player, connection in pairs(DAMAGE_CONNECTIONS) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+
+        DAMAGE_CONNECTIONS[player] = nil
+    end
+
+    -- Remove world ESP.
+    for _, data in pairs(VEHICLE_DRAW) do
+        safeDestroy(data.Billboard)
+    end
+
+    for _, data in pairs(BASE_DRAW) do
+        safeDestroy(data.Billboard)
+    end
+
     VEHICLE_DRAW = {}
     BASE_DRAW = {}
-    safeDestroy(GUI)
-    if _G.BloodyHubFOVRing then safeDestroy(_G.BloodyHubFOVRing); _G.BloodyHubFOVRing = nil end
 
+    safeDestroy(FOV_RING)
+    safeDestroy(GUI)
+
+    ENV.BloodyHubWorldScanBusy = nil
     ENV.BloodyHubUnload = nil
     ENV.BloodyHubStop = nil
 end
@@ -1535,4 +2225,7 @@ end
 ENV.BloodyHubUnload = unload
 ENV.BloodyHubStop = unload
 
-print("[BLOODY HUB v1.6.3 CLASSIC] Loaded. Auto Rebirth and Scanner removed; Combat, Visuals, World, Movement and Settings retained.")
+print(
+    "[BLOODY HUB v1.6.4 CLASSIC] Loaded. "
+    .. "Optimized ESP, Combat, World, Movement and Settings active."
+)
