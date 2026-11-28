@@ -1,11 +1,13 @@
+
 --[[
-BLOODY HUB v1.6.4 CLASSIC | WAR TYCOON
+BLOODY HUB v1.6.5 CLASSIC | WAR TYCOON
 Xeno client-side injection script.
 No external loadstring or remote code loading.
 
 Combat:
   Camera aimbot, Head/Torso selection, FOV, team check,
-  wall check, configurable hold key, explosive rapid activation.
+  wall check, configurable hold key, explosive rapid activation,
+  client-side ammo and reload modifications.
 
 Visuals:
   Optimized Player ESP, 2D box, red Highlight, R6/R15 skeleton,
@@ -55,10 +57,12 @@ local DAMAGE_CONNECTIONS = {}
 local WORLD_SCAN_CLOCK = 0
 local PLAYER_VISUAL_CLOCK = 0
 local MOVEMENT_CLOCK = 0
+local WEAPON_SCAN_CLOCK = 0
 
 local PLAYER_VISUAL_INTERVAL = 0.075
 local MOVEMENT_INTERVAL = 0.10
 local WORLD_SCAN_INTERVAL = 30
+local WEAPON_SCAN_INTERVAL = 0.15
 
 local RENDER_ERROR_REPORTED = false
 local AIM_HELD = false
@@ -88,6 +92,9 @@ local S = {
     AimSmoothness = 1,
     TeamCheck = false,
     WallCheck = false,
+
+    InfiniteAmmo = false,
+    NoReload = false,
 
     PlayerESP = false,
     BoxESP = true,
@@ -566,6 +573,16 @@ addInfo(
     50
 )
 
+addSection("Combat", "Local weapon modifications")
+addToggle("Combat", "Infinite Ammo (client-side)", "InfiniteAmmo")
+addToggle("Combat", "No Reload (client-side)", "NoReload")
+
+addInfo(
+    "Combat",
+    "These options only modify replicated client-side weapon values when available. They cannot guarantee server-side ammo or reload changes.",
+    50
+)
+
 --// VISUALS PAGE
 addSection("Visuals", "Optimized player ESP")
 addToggle("Visuals", "Player ESP master", "PlayerESP")
@@ -741,10 +758,40 @@ local function makeScreenLine(parent, color, thickness)
 end
 
 local function setLine(line, a, b, thickness)
+    if not line or not a or not b then return end
+
+    local camera = Workspace.CurrentCamera
+    if not camera then
+        line.Visible = false
+        return
+    end
+
+    local viewport = camera.ViewportSize
+
+    local function validPoint(p)
+        return p.X == p.X and p.Y == p.Y
+            and math.abs(p.X) < 100000
+            and math.abs(p.Y) < 100000
+    end
+
+    if not validPoint(a) or not validPoint(b) then
+        line.Visible = false
+        return
+    end
+
+    if a.X < -viewport.X or a.X > viewport.X * 2
+        or a.Y < -viewport.Y or a.Y > viewport.Y * 2
+        or b.X < -viewport.X or b.X > viewport.X * 2
+        or b.Y < -viewport.Y or b.Y > viewport.Y * 2 then
+        line.Visible = false
+        return
+    end
+
     local delta = b - a
     local length = delta.Magnitude
 
-    if length < 1 then
+    if length < 1
+        or length > math.max(viewport.X, viewport.Y) * 1.5 then
         line.Visible = false
         return
     end
@@ -841,7 +888,6 @@ local function createPlayerVisual(player)
         )
     end
 
-    -- R15 requires 15 line objects. The old script created only 14.
     for i = 1, 15 do
         d.Skeleton[i] = makeScreenLine(
             GUI,
@@ -1051,7 +1097,6 @@ local function updatePlayerESP(player, camera, localRoot)
         return
     end
 
-    -- Refresh cached parts only when the character changes.
     if d.Character ~= character then
         refreshPlayerCache(d, character)
     end
@@ -1071,7 +1116,6 @@ local function updatePlayerESP(player, camera, localRoot)
         updateDamageTracker(player, hum)
     end
 
-    -- Bounding box is calculated once per throttled ESP update.
     local ok, cf, size = pcall(function()
         return character:GetBoundingBox()
     end)
@@ -1111,7 +1155,23 @@ local function updatePlayerESP(player, camera, localRoot)
         end
     end
 
-    if validCorners < 2 or maxX <= minX or maxY <= minY then
+    -- STRICT BOX VALIDATION
+    local viewport = camera.ViewportSize
+    local boxWidth = maxX - minX
+    local boxHeight = maxY - minY
+
+    if validCorners < 2
+        or maxX <= minX
+        or maxY <= minY
+        or boxWidth > viewport.X * 1.25
+        or boxHeight > viewport.Y * 1.25
+        or boxWidth < 2
+        or boxHeight < 2
+        or maxX < 0
+        or maxY < 0
+        or minX > viewport.X
+        or minY > viewport.Y then
+
         for _, line in ipairs(d.Box) do
             line.Visible = false
         end
@@ -1147,7 +1207,7 @@ local function updatePlayerESP(player, camera, localRoot)
         end
     end
 
-    -- SKELETON: uses cached part references.
+    -- SKELETON
     if S.SkeletonESP then
         for index = 1, d.BoneCount do
             local pair = d.BoneParts[index]
@@ -1164,7 +1224,21 @@ local function updatePlayerESP(player, camera, localRoot)
                 local p1 = camera:WorldToViewportPoint(part1.Position)
                 local p2 = camera:WorldToViewportPoint(part2.Position)
 
-                if p1.Z > 0 and p2.Z > 0 then
+                local delta = Vector2.new(
+                    p2.X - p1.X,
+                    p2.Y - p1.Y
+                )
+
+                local viewport = camera.ViewportSize
+
+                if p1.Z > 0
+                    and p2.Z > 0
+                    and math.abs(p1.X) < viewport.X * 2
+                    and math.abs(p1.Y) < viewport.Y * 2
+                    and math.abs(p2.X) < viewport.X * 2
+                    and math.abs(p2.Y) < viewport.Y * 2
+                    and delta.Magnitude < math.max(viewport.X, viewport.Y) * 0.75 then
+
                     setLine(
                         line,
                         Vector2.new(p1.X, p1.Y),
@@ -1991,6 +2065,89 @@ local function updateWeaponActivation()
     end
 end
 
+--// CLIENT-SIDE WEAPON MODIFICATIONS
+local AMMO_NAMES = {
+    ammo = true,
+    currentammo = true,
+    ammunition = true,
+    bullets = true,
+    magazineammo = true,
+    clipammo = true,
+    reserveammo = true,
+    spareammo = true,
+    storedammo = true,
+    magammo = true
+}
+
+local RELOAD_NAMES = {
+    reloading = true,
+    isreloading = true,
+    reloadactive = true,
+    reloadinprogress = true
+}
+
+local function normalizeWeaponName(name)
+    return lower(name):gsub("[%s_%-]", "")
+end
+
+local function modifyWeaponValue(obj)
+    local name = normalizeWeaponName(obj.Name)
+
+    if S.InfiniteAmmo and AMMO_NAMES[name] then
+        if obj:IsA("IntValue") or obj:IsA("NumberValue") then
+            local ok, current = pcall(function()
+                return obj.Value
+            end)
+
+            if ok and type(current) == "number" and current < 999999 then
+                pcall(function()
+                    obj.Value = 999999
+                end)
+            end
+        end
+    end
+
+    if S.NoReload and RELOAD_NAMES[name] and obj:IsA("BoolValue") then
+        pcall(function()
+            obj.Value = false
+        end)
+    end
+end
+
+local function updateLocalWeaponMods()
+    if not S.InfiniteAmmo and not S.NoReload then
+        return
+    end
+
+    local character = LP.Character
+    if not character then return end
+
+    local tool = character:FindFirstChildOfClass("Tool")
+    if not tool then return end
+
+    for _, obj in ipairs(tool:GetDescendants()) do
+        modifyWeaponValue(obj)
+    end
+
+    if S.InfiniteAmmo then
+        for attributeName, attributeValue in pairs(tool:GetAttributes()) do
+            local name = normalizeWeaponName(attributeName)
+
+            if AMMO_NAMES[name] and type(attributeValue) == "number" then
+                pcall(function()
+                    tool:SetAttribute(attributeName, 999999)
+                end)
+            end
+        end
+    end
+
+    if S.NoReload then
+        pcall(function()
+            tool.Enabled = true
+        end)
+    end
+end
+
 --// PLAYER CLEANUP
 track(Players.PlayerRemoving, function(player)
     removePlayerVisual(player)
@@ -2104,6 +2261,14 @@ RunService:BindToRenderStep(
                     .. tostring(errNoClip or errSpeed)
                 )
             end
+        end
+
+        -- THROTTLED WEAPON MODIFICATIONS
+        WEAPON_SCAN_CLOCK += math.min(dt or 0, 0.25)
+
+        if WEAPON_SCAN_CLOCK >= WEAPON_SCAN_INTERVAL then
+            WEAPON_SCAN_CLOCK = 0
+            pcall(updateLocalWeaponMods)
         end
 
         -- RAPID ACTIVATION
@@ -2226,6 +2391,6 @@ ENV.BloodyHubUnload = unload
 ENV.BloodyHubStop = unload
 
 print(
-    "[BLOODY HUB v1.6.4 CLASSIC] Loaded. "
+    "[BLOODY HUB v1.6.5 CLASSIC] Loaded. "
     .. "Optimized ESP, Combat, World, Movement and Settings active."
 )
